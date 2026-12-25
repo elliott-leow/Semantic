@@ -97,6 +97,17 @@ enum DiscoveryChecks {
         let focused = FileContext(folder: dir.path + "/Sources")
         check("nearby project wins over an unrelated file", focused.boost(picked) > focused.boost(other))
 
+        add("/Applications/Aurora.app", .app)
+        for i in 1...8 {
+            let doc = add("/Work/Aurora-\(i).pdf")
+            db.addContent(doc, "Aurora")
+            db.run("UPDATE files SET mtime=? WHERE id=?", [Date().timeIntervalSince1970, doc])
+        }
+        let launcher = Engine(index: Index.load(store: db))
+        launcher.learning = false
+        check("app prefixes remain ahead of recent filename and body matches",
+              launcher.build("auror").hits.first?.path == "/Applications/Aurora.app")
+
         for i in 1...350 { db.addContent(camel, "raven", src: .page, loc: Double(i)) }
         let within = add("/Work/short.pdf")
         db.addContent(within, "A much longer passage containing raven in context", src: .page, loc: 85)

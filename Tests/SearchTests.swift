@@ -198,6 +198,8 @@ enum SearchTests {
         // must still arrive, using a separate metadata snapshot and SQLite connection.
         let latencyDB = temp.appendingPathComponent("latency.sqlite").path
         let latencyStore = Store(path: latencyDB)!
+        // Rollback mode lets an exclusive writer deliberately stall a reader.
+        latencyStore.exec("PRAGMA journal_mode=DELETE")
         for n in 0..<8 {
             let path = root.appendingPathComponent(n == 0 ? "Aspirin_Lab_Report.pdf" : "Aspirin Lab Report Draft \(n).pdf").path
             latencyStore.run("INSERT INTO files(path,name,kind,mtime,size,state,snippet) VALUES(?,?,?,?,?,3,'')",
@@ -240,6 +242,15 @@ enum SearchTests {
         latencyEngine.search("rename my aspirin lab report to new.pdf") { quickResults.append($0) }
         pump(until: { !quickResults.isEmpty }, timeout: 0.1)
         check(quickResults.isEmpty, "local file operations never become provisional executable results")
+        var blockedDelivered = false
+        latencyStore.exec("BEGIN EXCLUSIVE")
+        latencyEngine.search("grep:receipt") { _ in blockedDelivered = true }
+        pump(until: { false }, timeout: 0.08)
+        var freshName: String?
+        latencyEngine.search("aspir") { freshName = $0.hits.first?.title }
+        pump(until: { freshName != nil })
+        latencyStore.exec("COMMIT")
+        check(!blockedDelivered && freshName == "Aspirin_Lab_Report.pdf", "a blocked content reader never delays the next name query")
         var staleDeliveries = 0, latestResults: [SearchResult] = []
         latencyEngine.search("asprin") { _ in staleDeliveries += 1 }
         latencyEngine.search("grep:QZX-82749") { latestResults.append($0) }

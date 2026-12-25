@@ -338,6 +338,7 @@ final class Engine {
 
     private let queue = DispatchQueue(label: "semantic.engine", qos: .userInteractive)
     private let quickQueue = DispatchQueue(label: "semantic.file-search", qos: .userInteractive)
+    private let contentQueue = DispatchQueue(label: "semantic.content-search", qos: .userInitiated)
     private var quickIndex: Index
     private static let onQueue = DispatchSpecificKey<Bool>()
     private var index = Index()
@@ -668,11 +669,16 @@ final class Engine {
                 if self.spotlight, let lookup = r.lookup { self.addSpotlight(lookup, to: r, generation: gen, done: done) }
             }
             guard let plan, plan.readsContent else { return }
-            let read = { self.fileResult(plan, quick: true, stale: stale) }
-            let content = plan.ix.contentStore.map { $0.interruptible(when: stale, read) } ?? read()
-            guard self.isCurrent(gen) else { return }
-            let unchanged = names.flatMap { n in content.map { Self.sameRows(n, $0) } } ?? false
-            self.deliver(content, generation: gen, stage: .content, unchangedFrom: unchanged ? .names : nil, done: done)
+            // I/O and SQLite lock waits cannot be interrupted until SQLite regains
+            // control. Never put the next keystroke's name search behind them.
+            self.contentQueue.async { [names] in
+                guard self.isCurrent(gen) else { return }
+                let read = { self.fileResult(plan, quick: true, stale: stale) }
+                let content = plan.ix.contentStore.map { $0.interruptible(when: stale, read) } ?? read()
+                guard self.isCurrent(gen) else { return }
+                let unchanged = names.flatMap { n in content.map { Self.sameRows(n, $0) } } ?? false
+                self.deliver(content, generation: gen, stage: .content, unchangedFrom: unchanged ? .names : nil, done: done)
+            }
         }
     }
 
@@ -1178,14 +1184,21 @@ final class Engine {
                     why.name = l == 1 ? (exactIdentifier ? 26 : 16) : (l >= 0.95 ? (exactIdentifier ? 24 : 14) : (l >= 0.9 ? 10 : 6 * l + (l >= 0.56 && l < 0.65 ? 3 : 0)))
                     why.meaning = scanned ? (identifier ? 0.35 : semWeight) * min(6, sem[i]) : 0
                     if let words {
-                        // Discount weaker passages within the existing content weight.
-                        // Repeated hits cannot accumulate or overtake a strong filename.
-                        why.words = (identifier ? 10 : 5) - (strongest > 0 ? 0.45 * (1 - words.strength / strongest) : 0)
+                        // Discount weaker passages only for content-led results. A filename
+                        // prefix should keep its ordering when more passages are indexed.
+                        why.words = identifier ? 10 : 5
+                        if strongest > 0 && (contentOnly || l < 0.9) {
+                            why.words -= 0.45 * (1 - words.strength / strongest)
+                        }
                     }
                     s = why.name + why.meaning + why.words + min(9, boost)
                     // launching apps is what the bar is used for most: a named app outranks a file with a similar name,
                     // and a letter or two is almost always the start of an app's name
-                    if e.kind == .app { why.app = (l >= 0.95 ? 7 : (l >= 0.7 ? 5 : (l > 0 ? 1 : 0))) + (l >= 0.7 && lq.len <= 2 ? 2 : 0); s += why.app }
+                    if e.kind == .app {
+                        why.app = l >= 0.9 ? 7 : (l >= 0.7 ? 5 : (l > 0 ? 1 : 0))
+                        if l >= 0.7 && lq.len <= 2 { why.app += 2 }
+                        s += why.app
+                    }
                     if e.kind == .other { s -= 0.4; why.kind -= 0.4 }
                     if e.kind == .web { s -= 1; why.kind -= 1 } // history is plentiful; let files win ties
                     if filters.softKinds.contains(e.kind) { s += 1.2; why.kind += 1.2 }
