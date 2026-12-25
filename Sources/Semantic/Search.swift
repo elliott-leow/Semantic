@@ -3,6 +3,21 @@ import AppKit
 import Foundation
 import SQLite3
 
+// Keep input order for the vector mapping and tie breaks. Each chunk owns a disjoint
+// range of output slots, and concurrentPerform joins before the array is published.
+private func parallelMap<T, U>(_ items: [T], _ transform: (T) -> U) -> [U] {
+    guard items.count >= 8192 else { return items.map(transform) }
+    return items.withUnsafeBufferPointer { src in
+        [U](unsafeUninitializedCapacity: src.count) { buf, filled in
+            let base = buf.baseAddress!, chunks = 32
+            DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                for i in src.count * c / chunks..<src.count * (c + 1) / chunks { (base + i).initialize(to: transform(src[i])) }
+            }
+            filled = src.count
+        }
+    }
+}
+
 // Constants only; a class so hot loops read fields in place instead of copying a dozen references.
 final class Entry {
     let path: String      // file path, or URL / opaque key for non-file kinds
@@ -13,7 +28,7 @@ final class Entry {
     let stemCount: Int    // all stem tokens
     let ascii: Bool       // lname is ASCII, so substring tests can compare bytes
     let pathTokens: [String]
-    let pathAscii: Bool   // so are the path tokens
+    let asciiPath: Bool   // the whole path is ASCII
     let lpath: String
     let tokens: [String]
     let initials: String
@@ -24,12 +39,43 @@ final class Entry {
     let snippet: String   // kept only for kinds that are shown or acted on by their text
     let dupKey: String    // equal for copies of the same file
 
-    init(path: String, name: String, lname: String, stem: String, words: [String], stemCount: Int, ascii: Bool, pathTokens: [String],
-         pathAscii: Bool, lpath: String, tokens: [String], initials: String, kind: Kind, mtime: Double, size: Int, ext: String,
-         snippet: String, dupKey: String) {
-        self.path = path; self.name = name; self.lname = lname; self.stem = stem; self.words = words; self.stemCount = stemCount
-        self.ascii = ascii; self.pathTokens = pathTokens; self.pathAscii = pathAscii; self.lpath = lpath; self.tokens = tokens
-        self.initials = initials; self.kind = kind; self.mtime = mtime; self.size = size; self.ext = ext; self.snippet = snippet; self.dupKey = dupKey
+    struct Row {
+        let path: String, name: String, kind: Kind, mtime: Double, size: Int, snippet: String
+        let parent: String, folder: [String], reused: Entry?
+    }
+
+    init(_ row: Row) {
+        (path, name, kind, mtime, size, snippet) = (row.path, row.name, row.kind, row.mtime, row.size, row.snippet)
+        pathTokens = row.folder
+        lpath = path.lowercased()
+        asciiPath = path.utf8.allSatisfy { $0 < 128 }
+        lname = name.lowercased()
+        ascii = lname.utf8.allSatisfy { $0 < 128 }
+        // Preserve NSString's rules for unusual extensions, including names with spaces.
+        let dotted = name.utf8.contains(46)
+        ext = kind.isFile && dotted ? (name as NSString).pathExtension.lowercased() : ""
+        var base = dotted ? (lname as NSString).deletingPathExtension : lname
+        base.makeContiguousUTF8()
+        stem = base
+        tokens = nameTokens(name)
+        let parts = stemTokens(lname: lname, stem: stem, nameTokens: tokens, ascii: ascii)
+        stemCount = parts.count
+        words = parts.filter { !stopwords.contains($0) }
+        if kind == .app { initials = String(tokens.compactMap(\.first)) }
+        else if kind.isFile && ascii {
+            var caps = [UInt8](), prev: UInt8 = 0
+            for c in name.utf8.prefix(base.utf8.count) {
+                if (c | 32) &- 97 < 26, (prev | 32) &- 97 >= 26 || (prev >= 97 && c < 97) { caps.append(c | 32) }
+                prev = c
+            }
+            initials = String(decoding: caps, as: UTF8.self)
+        } else { initials = "" }
+        if kind.isFile && kind != .folder && kind != .app && size > 0 {
+            if base.utf8.contains(0x29) || Engine.bytesContain(base, "copy") {
+                base = Rx.replace(base, "(\\s*\\(\\d+\\)|\\s+copy(\\s+\\d+)?)+$", "")
+            }
+            dupKey = "\(row.parent)/\(base).\(ext)#\(size)"
+        } else { dupKey = path }
     }
 }
 
@@ -70,6 +116,7 @@ func stemTokens(lname: String, stem: String, nameTokens toks: [String], ascii: B
 // Snapshot of the index: entries plus one int8 matrix of vectors. Only the engine queue appends rows.
 final class Index {
     var entries: [Entry] = []
+    private(set) var newestFiles: [Int] = []
     var rowEntry: [Int32] = []
     var rowSrc: [UInt8] = []
     var rowLoc: [Float] = []
@@ -81,6 +128,12 @@ final class Index {
     var dirs = Set<String>()    // lowercased folder names occurring in some file's path
     var byID: [Int64: Int] = [:]
     var contentStore: Store?
+    // Shared by the two snapshots of this generation only. A previous query never retains old entries.
+    fileprivate final class Scores {
+        let lock = NSLock()
+        var last: (query: Engine.LexQuery, values: [Float])?
+    }
+    fileprivate var scores = Scores()
     private(set) var vecs: UnsafeMutablePointer<Int8>?
     private var capacity = 0
     private var sortedRows = 0           // rows loaded in entry order, found by binary search
@@ -89,68 +142,94 @@ final class Index {
 
     deinit { vecs?.deallocate() }
 
-    static func load(store: Store? = Store(readonly: true), vectors: Bool = true) -> Index {
+    static func load(store: Store? = Store(readonly: true), vectors: Bool = true, previous: Index? = nil, live: LiveFiles = LiveFiles(), cache: NameCache? = nil, metadataReady: ((Index) -> Void)? = nil) -> Index {
         let ix = Index()
         guard let store else { return ix }
         ix.contentStore = store
         // A read transaction keeps metadata and vector row mappings in the same snapshot.
         store.exec("BEGIN")
         defer { store.exec("COMMIT") }
-        ix.loadMetadata(store)
+        ix.loadMetadata(store, previous: previous, live: live, cache: cache)
+        metadataReady?(ix)
         if vectors { ix.loadVectors(store) }
         return ix
     }
 
-    func loadMetadata(_ store: Store) {
-        var ids: [Int64: Int] = [:], parents = Set<String>()
-        var folderTokens: [String: (String, [String], Bool)] = [:]  // files in one folder share its tokens
-        // snippets are kept only for kinds that are not files (see Entry.snippet), so file rows skip reading theirs
-        store.run("SELECT id,path,name,kind,mtime,size,CASE WHEN kind > ? THEN snippet ELSE '' END FROM files ORDER BY id", [Kind.folder.rawValue]) { [self] st in
-            let name = colText(st, 2), path = colText(st, 1)
+    func loadMetadata(_ store: Store, previous: Index? = nil, live: LiveFiles = LiveFiles(), cache: NameCache? = nil) {
+        var changes = live.resolve(previous: previous)
+        var foldersSeen: [String: (String, [String])] = [:], input: [Entry.Row] = []
+        let stamp = cache != nil && live.paths.isEmpty ? store.meta("fileStamp") : nil
+        let cached = previous == nil ? stamp.flatMap { cache?.read($0) } : nil
+        let filter = cached == nil ? "" : " WHERE kind > \(Kind.folder.rawValue)"
+        var ids: [Int64] = []
+        input.reserveCapacity(previous?.entries.count ?? 0)
+        let complete = store.scan("SELECT id,path,name,kind,mtime,size,CASE WHEN kind > ? THEN snippet ELSE '' END FROM files\(filter) ORDER BY id", [Kind.folder.rawValue], until: nil) { st in
+            let id = sqlite3_column_int64(st, 0), path = colText(st, 1), name = colText(st, 2)
             let kind = Kind(rawValue: Int(sqlite3_column_int(st, 3))) ?? .other
-            let toks = nameTokens(name), size = Int(sqlite3_column_int64(st, 5))
-            let lname = name.lowercased(), lpath = path.lowercased()
-            // Extensions follow NSString's rules (a "." followed by a space is no extension); a name without
-            // a dot has none, and skips the bridge. Bridged results are copied: a native string hashes and
-            // compares several times faster.
-            let dotted = name.utf8.contains(UInt8(ascii: "."))
-            let ext = kind.isFile && dotted ? (name as NSString).pathExtension.lowercased() : ""
-            var stem = lname
-            if dotted { stem = (lname as NSString).deletingPathExtension; stem.makeContiguousUTF8() }
-            let ascii = lname.utf8.allSatisfy { $0 < 0x80 }
-            let stemToks = stemTokens(lname: lname, stem: stem, nameTokens: toks, ascii: ascii)
-            // the name without its extension, lowercased: the same as the stem
-            var base = stem
-            // a match ends in ")" or holds "copy"; most names have neither
-            if base.utf8.contains(0x29) || Engine.bytesContain(base, "copy") {
-                base = Rx.replace(base, "(\\s*\\(\\d+\\)|\\s+copy(\\s+\\d+)?)+$", "")
+            let mtime = sqlite3_column_double(st, 4), size = Int(sqlite3_column_int64(st, 5)), snippet = kind.isFile ? "" : colText(st, 6)
+            if !live.paths.isEmpty && kind.isFile && !changes.keep(path) { return }
+            ids.append(id)
+            // A deleted id can be reused. Swift string equality alone misses changes in Unicode spelling.
+            var reused: Entry?, parent = "", tokens: [String] = []
+            if let previous, let i = previous.byID[id] {
+                let e = previous.entries[i]
+                if e.kind == kind, e.size == size, e.mtime == mtime, e.path.utf8.elementsEqual(path.utf8),
+                   e.name.utf8.elementsEqual(name.utf8), e.snippet.utf8.elementsEqual(snippet.utf8) { reused = e }
             }
-            // Do not collapse numbered chapters or unrelated same-size files in other folders.
-            let parent = parentPath(path)
-            // String keys compare canonically; reuse only for the very same bytes
-            let (ptoks, pascii) = folderTokens[parent].flatMap { $0.0.utf8.elementsEqual(parent.utf8) ? ($0.1, $0.2) : nil } ?? {
-                let t = nameTokens(parent), ascii = t.allSatisfy { $0.utf8.allSatisfy { $0 < 0x80 } }
-                folderTokens[parent] = (parent, t, ascii)
-                return (t, ascii)
-            }()
-            let dup = kind.isFile && kind != .folder && kind != .app && size > 0 ? "\(parent)/\(base).\(ext)#\(size)" : path
-            ids[sqlite3_column_int64(st, 0)] = entries.count
-            byPath[path] = entries.count
-            if kind == .folder { folders.insert(lname) }
-            if kind.isFile {
-                names.insert(lname); names.insert(stem); lpaths.insert(lpath)
-                let lparent = parentPath(lpath)
-                if parents.insert(lparent).inserted {
-                    for c in lparent.split(separator: "/") { dirs.insert(String(c)) }
+            if reused == nil {
+                parent = parentPath(path)
+                if let cached = foldersSeen[parent], cached.0.utf8.elementsEqual(parent.utf8) { tokens = cached.1 }
+                else { tokens = nameTokens(parent); foldersSeen[parent] = (parent, tokens) }
+            }
+            input.append(Entry.Row(path: path, name: name, kind: kind, mtime: mtime, size: size, snippet: snippet,
+                                   parent: parent, folder: tokens, reused: reused))
+        }
+        if let cached {
+            // Merge the fresh non-file rows by id so vectors and tie breaks retain database order.
+            var merged: [Entry.Row] = [], n = 0
+            merged.reserveCapacity(cached.ids.count + ids.count)
+            func append(_ id: Int64, _ row: Entry.Row) { byID[id] = merged.count; merged.append(row) }
+            for (i, id) in cached.ids.enumerated() {
+                while n < ids.count, ids[n] < id { append(ids[n], input[n]); n += 1 }
+                append(id, cached.input[i])
+            }
+            while n < ids.count { append(ids[n], input[n]); n += 1 }
+            input = merged
+        } else {
+            byID.reserveCapacity(ids.count)
+            for (i, id) in ids.enumerated() { byID[id] = i }
+            input.append(contentsOf: changes.added.values)
+        }
+        entries = parallelMap(input) { $0.reused ?? Entry($0) }
+        if complete, let stamp, cached == nil { cache?.schedule(entries, ids: byID, stamp: stamp) }
+        // Build independent lookup tables from the same immutable entries before either queue sees them.
+        let rows = entries
+        DispatchQueue.concurrentPerform(iterations: 4) { part in
+            switch part {
+            case 0:
+                self.byPath.reserveCapacity(rows.count)
+                for (i, e) in rows.enumerated() { self.byPath[e.path] = i }
+                self.lpaths = Set(rows.lazy.filter { $0.kind.isFile }.map(\.lpath))
+            case 1:
+                self.names.reserveCapacity(rows.count)
+                for e in rows where e.kind.isFile {
+                    self.names.insert(e.lname)
+                    if e.stem != e.lname { self.names.insert(e.stem) }
+                    if e.kind == .folder { self.folders.insert(e.lname) }
+                }
+            case 2:
+                var parents = Set<String>()
+                for e in rows where e.kind.isFile {
+                    let parent = parentPath(e.lpath)
+                    if parents.insert(parent).inserted { self.dirs.formUnion(parent.split(separator: "/").map(String.init)) }
+                }
+            default:
+                self.newestFiles = rows.indices.filter { rows[$0].kind.isFile }.sorted {
+                    let a = rows[$0], b = rows[$1]
+                    return a.mtime != b.mtime ? a.mtime > b.mtime : a.path < b.path
                 }
             }
-            entries.append(Entry(path: path, name: name, lname: lname, stem: stem, words: stemToks.filter { !stopwords.contains($0) },
-                                 stemCount: stemToks.count, ascii: ascii, pathTokens: ptoks, pathAscii: pascii, lpath: lpath, tokens: toks,
-                                 initials: String(toks.compactMap(\.first)), kind: kind,
-                                 mtime: sqlite3_column_double(st, 4), size: size, ext: ext,
-                                 snippet: kind.isFile ? "" : colText(st, 6), dupKey: dup))
         }
-        byID = ids
     }
 
     func loadVectors(_ store: Store) {
@@ -161,28 +240,29 @@ final class Index {
         vecs?.deallocate()
         vecs = buf
         capacity = n
-        var sorted = true
+        rowEntry.reserveCapacity(n)
+        rowSrc.reserveCapacity(n)
+        rowLoc.reserveCapacity(n)
         store.run("SELECT file_id,src,v,loc FROM vecs ORDER BY file_id") { [self] st in
             let src = Int(sqlite3_column_int(st, 1))
             guard let i = byID[sqlite3_column_int64(st, 0)], (0..<SRC_COUNT).contains(src),
                   rows < n, sqlite3_column_bytes(st, 2) == DIM, let blob = sqlite3_column_blob(st, 2) else { return }
             memcpy(buf + rows * DIM, blob, DIM)
-            if let last = rowEntry.last, last > Int32(i) { sorted = false }
             rowEntry.append(Int32(i))
             rowSrc.append(UInt8(src))
             rowLoc.append(Float(sqlite3_column_double(st, 3)))
         }
         rowNorm = [Float](repeating: 0, count: rows)
         sb_norms_i8(buf, rows, &rowNorm)
-        if sorted { sortedRows = rows } else {
-            for r in 0..<rows { addedRows[Int(rowEntry[r]), default: []].append(r) }
-        }
+        sortedRows = rows // both SELECTs are ordered by file id
     }
 
     // Value arrays are shared until mutated; never share a SQLite connection between queues.
     func metadataSnapshot(store: Store? = nil) -> Index {
         let ix = Index()
+        ix.scores = scores
         ix.entries = entries
+        ix.newestFiles = newestFiles
         ix.byPath = byPath
         ix.byID = byID
         ix.folders = folders
@@ -302,6 +382,10 @@ final class Engine {
         DispatchQueue.getSpecific(key: Self.onQueue) == true ? f() : queue.sync(execute: f)
     }
 
+    private let cache = NameCache(automatic: CommandLine.arguments.count == 1)
+    private var live = LiveFiles()
+    func setLiveFiles(_ files: LiveFiles) { lock.withLock { live = files } }
+
     private final class Load {
         let ready = DispatchSemaphore(value: 0)
         var index: Index?
@@ -309,15 +393,49 @@ final class Engine {
     }
 
     // Metadata is read once, inside the transaction that then reads vectors: file search gets it as soon
-    // as it is read, even while the model queue is busy, and both queues keep their enqueue order.
+    // as it is read, even while the model queue is busy.
+    // The first load comes before any search queued after it: there is nothing to search without it. Later loads
+    // are read on their own queue and swapped in when complete, so a search meanwhile uses the previous index
+    // instead of waiting (the bar reloads as it opens, when files changed while it was hidden).
     func reloadIndex() {
+        lock.lock()
+        let first = !loaded, again = reloadQueued
+        loaded = true
+        if !first { reloadQueued = true }
+        lock.unlock()
+        if first { return loadInOrder() }
+        if again { return }  // the reload still waiting to start reads the latest rows
+        loadQueue.async {
+            self.lock.lock()
+            self.reloadQueued = false
+            self.lock.unlock()
+            guard let store = Store(readonly: true) else { return }
+            let previous = self.quickQueue.sync { self.quickIndex }
+            let ix = Index.load(store: store, previous: previous, live: self.lock.withLock { self.live }, cache: self.cache) { ix in
+                let quick = ix.metadataSnapshot(store: Store(readonly: true))
+                self.quickQueue.async {
+                    self.quickIndex = quick
+                    DispatchQueue.main.async { self.onChange?() }
+                }
+            }
+            self.queue.async {
+                self.index = ix
+                DispatchQueue.main.async { self.onChange?() }
+            }
+        }
+    }
+
+    private let loadQueue = DispatchQueue(label: "semantic.index-load", qos: .userInitiated)
+    private var loaded = false, reloadQueued = false  // under `lock`
+
+    private func loadInOrder() {
         let job = Load()
         quickQueue.async {
             defer { job.ready.signal() }
             guard let store = Store(readonly: true) else { self.quickIndex = Index(); return }
             store.exec("BEGIN")
             let ix = Index()
-            ix.loadMetadata(store)
+            ix.loadMetadata(store, cache: self.cache)
             ix.contentStore = store
             (job.index, job.store) = (ix, store)
             self.quickIndex = ix.metadataSnapshot(store: Store(readonly: true))
@@ -335,7 +453,7 @@ final class Engine {
 
     // on the engine queue: a full load now, shared with file search
     private func loadNow() {
-        let ix = Index.load()
+        let ix = Index.load(previous: index, live: lock.withLock { live })
         index = ix
         let quick = ix.metadataSnapshot(store: Store(readonly: true))
         quickQueue.async { self.quickIndex = quick }
@@ -404,8 +522,8 @@ final class Engine {
         store.run("SELECT id, name, snippet FROM files WHERE state = 2 LIMIT 5") { todo.append((sqlite3_column_int64($0, 0), colText($0, 1), colText($0, 2))) }
         guard !todo.isEmpty else { return }
         // clips copied since the last load are not in the snapshot: load once, then add vectors in place
-        var reload = todo.contains { index.byID[$0.0] == nil }
-        if reload { loadNow() }
+        if todo.contains(where: { index.byID[$0.0] == nil }) { loadNow() }
+        var reload = false
         var completed = 0
         for (id, name, body) in todo {
             if let v = e.document(title: name, body: String(body.prefix(900))) {
@@ -485,7 +603,7 @@ final class Engine {
         locked {
             let q = Rx.replace(phrase.lowercased(), "^(the|my|a|an|this|that) ", "")
             let ok: Set<Kind> = [.doc, .image, .audio, .video, .other]
-            var r = rank(rest: q, filters: Filters(), gate: 3.4, boosts: [:]).filter { ok.contains(index.entries[$0.i].kind) }.prefix(25).map { x -> Ranked in
+            var r = rank(rest: q, filters: Filters(), gate: 3.4, boosts: [:], approximate: false).filter { ok.contains(index.entries[$0.i].kind) }.prefix(25).map { x -> Ranked in
                 var x = x
                 let k = index.entries[x.i].kind
                 x.score += k == .doc ? 0.8 : (k == .other ? -0.6 : 0)
@@ -521,37 +639,84 @@ final class Engine {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         quickQueue.async {
             guard self.isCurrent(gen) else { return }
+            let begun = Date()
             if chips.isEmpty, text.isEmpty {
-                self.deliver(self.suggestions(self.quickIndex), generation: gen, done: done)
+                self.deliver(self.suggestions(self.quickIndex), generation: gen, stage: .full, done: done)
                 return
             }
             // both passes share one reading of the text as arithmetic
             let calc = chips.isEmpty ? Calc.answer(text) : nil
             let stale = { !self.isCurrent(gen) }
-            if chips.isEmpty, let quick = self.quickFiles(text, calc: calc, stale: stale) {
-                self.deliver(quick, generation: gen, done: done)
+            let plan = chips.isEmpty ? self.filePlan(FileQuery(text, isCalc: calc != nil), in: self.quickIndex, quick: true, calc: calc) : nil
+            // Names first: they are in memory, and they are what a launcher is typed for ("fin" is Finder).
+            // When content has to be read too, the names wait for it until `contentBudget` after the search began,
+            // so a quick content pass replaces them before anything is drawn and a slow one ("fin*" on a cold disk)
+            // never holds them up.
+            var names: SearchResult?
+            if let plan, !plan.query.contentOnly || !plan.readsContent,
+               let r = self.fileResult(plan, quick: true, content: false, stale: stale) {
+                names = r
+                let wait = plan.readsContent ? max(0, Self.contentBudget - Date().timeIntervalSince(begun)) : 0
+                self.deliver(r, generation: gen, stage: plan.readsContent ? .names : .content, after: wait, done: done)
             }
-            // Queue refinement after quick delivery was enqueued: it can never be followed
-            // by an older preliminary result for the same generation.
+            // The full pass starts now, alongside the content pass. Stages are shown in order whichever finishes first.
             self.queue.async {
                 guard self.isCurrent(gen) else { return }
                 let r = self.build(text, chips: chips, calc: .some(calc), stale: stale)
                 guard self.isCurrent(gen) else { return }
-                self.deliver(r, generation: gen, done: done)
+                self.deliver(r, generation: gen, stage: .full, done: done)
                 if self.spotlight, let lookup = r.lookup { self.addSpotlight(lookup, to: r, generation: gen, done: done) }
             }
+            guard let plan, plan.readsContent else { return }
+            let read = { self.fileResult(plan, quick: true, stale: stale) }
+            let content = plan.ix.contentStore.map { $0.interruptible(when: stale, read) } ?? read()
+            guard self.isCurrent(gen) else { return }
+            let unchanged = names.flatMap { n in content.map { Self.sameRows(n, $0) } } ?? false
+            self.deliver(content, generation: gen, stage: .content, unchangedFrom: unchanged ? .names : nil, done: done)
+        }
+    }
+
+    // How long after a search begins its name matches wait for the content pass before they are shown on their
+    // own: under a frame.
+    static let contentBudget = 0.016
+
+    // How far a search has got. A stage is shown only while its search is current and nothing from a later stage
+    // of it has been shown, so a preliminary result can never replace a fuller one, whichever queue finishes first.
+    private enum Stage: Int { case names = 1, content, full, spotlight }
+    private var shown = (generation: 0, stage: 0)  // main queue only
+
+    // A nil result, or one with the same rows as the stage on screen (`unchangedFrom`), only records the stage.
+    private func deliver(_ result: SearchResult?, generation: Int, stage: Stage, after delay: Double = 0,
+                         unchangedFrom earlier: Stage? = nil, done: @escaping (SearchResult) -> Void) {
+        let show = {
+            guard self.isCurrent(generation), self.shown.generation != generation || self.shown.stage < stage.rawValue else { return }
+            let repeated = earlier.map { self.shown.generation == generation && self.shown.stage == $0.rawValue } ?? false
+            self.shown = (generation, stage.rawValue)
+            if let result, !repeated { done(result) }
+        }
+        if delay > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: show) }
+        else { DispatchQueue.main.async(execute: show) }
+    }
+
+    // whether two results draw the same rows
+    private static func sameRows(_ a: SearchResult, _ b: SearchResult) -> Bool {
+        a.note == b.note && a.hits.count == b.hits.count && zip(a.hits, b.hits).allSatisfy {
+            $0.selectionIdentity == $1.selectionIdentity && $0.title == $1.title && $0.subtitle == $1.subtitle
+                && $0.excerpt == $1.excerpt && $0.tag == $1.tag
         }
     }
 
     // Fill name-search gaps, including a new file inside a watched root whose scan is still queued.
     private func addSpotlight(_ text: String, to r: SearchResult, generation gen: Int, done: @escaping (SearchResult) -> Void) {
         let ix = index, have = Set(r.hits.compactMap(\.path))
+        let scope = lock.withLock { live }
         let room = SearchResult.fileLimit - have.count
         guard room > 0 else { return }
         spotQueue.async {
             guard self.isCurrent(gen) else { return }
+            var parents: [String: Indexer.Start] = [:]
             let paths = Spotlight.names(text, limit: room) { p in
-                have.contains(p) || ix.byPath[p] != nil
+                have.contains(p) || ix.byPath[p] != nil || !scope.permits(p, parents: &parents)
             }
             guard !paths.isEmpty else { return }
             self.queue.async {
@@ -563,7 +728,7 @@ final class Engine {
                     h.why = "Spotlight name match"
                     return h
                 }, at: at)
-                self.deliver(SearchResult(hits: hits, note: r.note), generation: gen, done: done)
+                self.deliver(SearchResult(hits: hits, note: r.note), generation: gen, stage: .spotlight, done: done)
             }
         }
     }
@@ -586,12 +751,21 @@ final class Engine {
         index.names.contains(text.lowercased()) || index.lpaths.contains((text as NSString).expandingTildeInPath.lowercased())
     }
 
-    private func quickFiles(_ text: String, calc: CalcResult?, stale: (() -> Bool)? = nil) -> SearchResult? {
-        guard !text.isEmpty else { return SearchResult(hits: []) }
-        let ix = quickIndex, query = FileQuery(text, isCalc: calc != nil)
-        if let error = query.error { return SearchResult(hits: [], note: error) }
-        let literalName = Self.hasLiteralName(text, in: ix)
-        if !query.explicit, !literalName {
+    // File search's reading of the text, made once for its name pass and its content pass.
+    private struct FilePlan {
+        let ix: Index, query: FileQuery, filters: Filters, rest: String, literalName: Bool
+        let lexes: [Float]?, boosts: [String: Float]
+        // whether rank would read the full-text index: not for patterns, exact names, or a letter or two
+        let readsContent: Bool
+    }
+
+    private func filePlan(_ query: FileQuery, in ix: Index, quick: Bool = false, calc: CalcResult? = nil) -> FilePlan? {
+        let text = query.input
+        if query.error != nil {
+            return FilePlan(ix: ix, query: query, filters: Filters(), rest: "", literalName: false, lexes: nil, boosts: [:], readsContent: false)
+        }
+        let literalName = !query.explicit && Self.hasLiteralName(text, in: ix)
+        if quick, !query.explicit, !literalName {
             guard calc == nil, !Assistant.looksLikeQuestion(text),
                   Calc.rx(text.lowercased(), "^(?:please )?(?:convert|turn|change|export|save|make|rename|move|copy|zip|compress|resize|rotate|trash|delete|print|email|send|mail|remind|set|create|run|quit|close)\\b.*") == nil else { return nil }
         }
@@ -601,30 +775,62 @@ final class Engine {
         else {
             (filters, rest) = Filters.parse(text, folderExists: ix.hasFolder)
         }
-        let ranked: [Ranked]
-        if query.pattern != nil {
-            ranked = ix.entries.enumerated().filter { query.matches($0.element) }.sorted {
-                if $0.element.mtime != $1.element.mtime { return $0.element.mtime > $1.element.mtime }
-                return $0.element.path < $1.element.path
-            }.map { Ranked(i: $0.offset, score: 1, lex: 1, loc: 0, src: 0) }
-        } else {
-            // every entry's name match is needed then; the full pass reuses them
-            let lexes = filters.isEmpty && !query.contentOnly ? Self.lexes(LexQuery.ranking(rest), ix) : nil
-            ranked = rank(rest: rest, filters: filters, gate: 3.4, boosts: boosts(Self.norm(query.explicit ? query.text : text)),
-                          nameOnly: literalName && !query.explicit, contentOnly: query.contentOnly, snapshot: ix, semantic: false, lexes: lexes, stale: stale)
-        }
-        if stale?() == true { return nil }
-        var seen = Set<String>()
-        let top = ranked.filter { r in
+        let ranking = LexQuery.ranking(rest)
+        // every entry's name match is needed then; both passes and the full pass reuse them
+        let broad = filters.isEmpty || (filters.kinds?.count ?? 0) > 1
+        let lexes = query.pattern == nil && broad && !rest.isEmpty && !query.contentOnly ? Self.lexes(ranking, ix) : nil
+        let reads = query.pattern == nil && !literalName && (query.contentOnly || ranking.len >= 3)
+        return FilePlan(ix: ix, query: query, filters: filters, rest: rest, literalName: literalName, lexes: lexes,
+                         boosts: boosts(Self.norm(query.explicit ? query.text : text)), readsContent: reads)
+    }
+
+    // The quick pass, final file results and Show More all use the same order and duplicate keys.
+    private func fileHits(_ plan: FilePlan, quick: Bool = false, content: Bool = true, skip: Int = 0,
+                          limit: Int = SearchResult.fileLimit, stale: (() -> Bool)? = nil) -> [Hit] {
+        let ix = plan.ix, query = plan.query
+        guard query.error == nil, limit > 0 else { return [] }
+        var seen = Set<String>(), hits: [Hit] = []
+        func take(_ r: Ranked) {
             let e = ix.entries[r.i]
-            return e.kind.isFile && (!query.explicit || query.matches(e)) && seen.insert(e.dupKey).inserted
-        }.prefix(SearchResult.fileLimit)
-        var hits = top.map { hit($0, copies: 0, snapshot: ix) }
-        guard !hits.isEmpty else { return nil }
+            if e.kind.isFile, seen.insert(e.dupKey).inserted, seen.count > skip {
+                hits.append(hit(r, copies: 0, snapshot: ix))
+            }
+        }
+        if query.pattern != nil || (plan.rest.isEmpty && !plan.filters.isEmpty) {
+            // File listing scores increase monotonically with mtime. Stop at the requested
+            // page instead of materialising and sorting a Ranked for every matching file.
+            for (n, i) in ix.newestFiles.enumerated() {
+                if n % 256 == 0, stale?() == true { return [] }
+                let e = ix.entries[i]
+                if query.pattern != nil {
+                    guard query.matches(e) else { continue }
+                    take(Ranked(i: i, score: 1, lex: 1, loc: 0, src: 0))
+                } else {
+                    guard plan.filters.matches(e) else { continue }
+                    take(Ranked(i: i, score: Float((e.mtime - 1.6e9) / 86400), lex: 0, loc: 0, src: 0, why: Why(newest: true)))
+                }
+                if hits.count == limit { break }
+            }
+        } else {
+            let ranked = rank(rest: plan.rest, filters: plan.filters, gate: 3.4, boosts: plan.boosts, nameOnly: plan.literalName,
+                              contentOnly: query.contentOnly, content: content, snapshot: ix, semantic: !quick, lexes: plan.lexes, stale: stale)
+            for r in ranked {
+                take(r)
+                if hits.count == limit { break }
+            }
+        }
+        return hits
+    }
+
+    private func fileResult(_ plan: FilePlan, quick: Bool = false, content: Bool = true, stale: (() -> Bool)?) -> SearchResult? {
+        let query = plan.query, text = quick ? query.input : query.text
+        if let error = query.error { return SearchResult(hits: [], note: error) }
+        var hits = fileHits(plan, quick: quick, content: content, stale: stale)
+        if quick && (hits.isEmpty || stale?() == true) { return nil }
         let files = Assistant.attachmentFiles(hits.compactMap(\.path))
         if !files.isEmpty, !Self.launching(text, hits) { hits.append(Assistant.hit(text, files: files)) }
-        if !query.explicit, text.count >= 2 { hits.append(Actions.web(text)) }
-        let note = filters.notes.joined(separator: " · ")
+        if quick, !query.explicit, text.count >= 2 { hits.append(Actions.web(text)) }
+        let note = plan.filters.notes.joined(separator: " · ")
         return SearchResult(hits: hits, note: query.explicit || note.isEmpty ? note : "Filter: " + note)
     }
 
@@ -636,14 +842,15 @@ final class Engine {
     // What lex needs from a query, worked out once rather than for every entry.
     struct LexQuery: Equatable {
         let q: String, qt: [String], qtLong: [Bool], expanded: String, suffix: String
-        let slash: Bool, len: Int, ascii: Bool, qtAscii: Bool, prefixAscii: Bool, tokenPriority: Bool
+        let slash: Bool, len: Int, ascii: Bool, qtAscii: Bool, prefixAscii: Bool, tokenPriority: Bool, tokenHasDigits: Bool
 
         init(_ q: String, _ qt: [String]) {
             self.q = q
             self.qt = qt
             // Numeric identifiers need exact digits, not typo correction; decide once per query.
             qtLong = qt.map { $0.count >= 4 && !$0.contains(where: { $0.isNumber }) }
-            tokenPriority = qt.count == 1 || qt.contains { $0.contains(where: { $0.isNumber }) }
+            tokenHasDigits = qt.contains { $0.contains(where: { $0.isNumber }) }
+            tokenPriority = qt.count == 1 || tokenHasDigits
             expanded = (q as NSString).expandingTildeInPath.lowercased()
             suffix = "/" + q
             slash = q.contains("/")
@@ -677,47 +884,21 @@ final class Engine {
         if ascii ? Self.bytesPrefix(e.lname, q) : e.lname.hasPrefix(q) { return 0.9 }
         var best: Float = 0
         if !qt.isEmpty {
-            if !x.tokenPriority {
-                // Ordinary descriptions keep the cheaper prefix pass and their existing weighting.
-                var names = 0, paths = 0
-                let tokAscii = x.qtAscii && e.ascii, pathAscii = x.qtAscii && e.pathAscii
-                for t in qt {
-                    if tokAscii ? e.tokens.contains(where: { Self.bytesPrefix($0, t) }) : e.tokens.contains(where: { $0.hasPrefix(t) }) { names += 1; paths += 1 }
-                    else if pathAscii ? e.pathTokens.contains(where: { Self.bytesPrefix($0, t) }) : e.pathTokens.contains(where: { $0.hasPrefix(t) }) { paths += 1 }
+            var names = 0, paths = 0, exactNames = 0, exactPaths = 0
+            for t in qt {
+                let name = tokenMatch(e.tokens, t, ascii: x.qtAscii && e.ascii, exact: x.tokenPriority)
+                if name > 0 {
+                    names += 1; paths += 1
+                    if name == 2 { exactNames += 1; exactPaths += 1 }
+                } else {
+                    let path = tokenMatch(e.pathTokens, t, ascii: x.qtAscii && e.asciiPath, exact: x.tokenPriority)
+                    if path > 0 { paths += 1 }
+                    if path == 2 { exactPaths += 1 }
                 }
-                if names == qt.count { return 0.8 }
-                if paths == qt.count { best = 0.7 }
-                else { best = 0.25 * Float(names) / Float(qt.count) }
-            } else {
-                var names = 0, paths = 0, exactNames = 0, exactPaths = 0
-                let tokAscii = x.qtAscii && e.ascii, pathAscii = x.qtAscii && e.pathAscii
-                for t in qt {
-                    var namePrefix = false, nameExact = false
-                    for token in e.tokens {
-                        if tokAscii ? Self.bytesPrefix(token, t) : token.hasPrefix(t) {
-                            namePrefix = true
-                            if tokAscii ? token.utf8.count == t.utf8.count : token == t { nameExact = true; break }
-                        }
-                    }
-                    if nameExact { names += 1; paths += 1; exactNames += 1; exactPaths += 1 }
-                    else {
-                        if namePrefix { names += 1; paths += 1; continue }
-                        var pathPrefix = false, pathExact = false
-                        for token in e.pathTokens {
-                            if pathAscii ? Self.bytesPrefix(token, t) : token.hasPrefix(t) {
-                                pathPrefix = true
-                                if pathAscii ? token.utf8.count == t.utf8.count : token == t { pathExact = true; break }
-                            }
-                        }
-                        if pathExact { exactPaths += 1 }
-                        if pathExact || pathPrefix { paths += 1 }
-                    }
-                }
-                if exactNames > 0 && exactPaths == qt.count { return 0.95 }
-                else if names == qt.count { return 0.8 }
-                else if paths == qt.count { best = 0.7 }
-                else { best = 0.25 * Float(names) / Float(qt.count) }
             }
+            if exactNames > 0 && exactPaths == qt.count { return 0.95 }
+            if names == qt.count { return 0.8 }
+            best = paths == qt.count ? 0.7 : 0.25 * Float(names) / Float(qt.count)
         }
         if x.len >= 3, x.ascii && e.ascii ? Self.bytesContain(e.lname, q) : e.lname.contains(q) { best = max(best, 0.65) }
         if x.slash, e.lpath.contains(x.expanded) { best = max(best, 0.7) }
@@ -732,9 +913,21 @@ final class Engine {
         return best
     }
 
+    // 0 absent, 1 prefix, 2 whole token. Descriptions need only the first prefix.
+    @inline(__always)
+    private static func tokenMatch(_ tokens: [String], _ term: String, ascii: Bool, exact: Bool) -> Int {
+        var prefix = false
+        for token in tokens where ascii ? bytesPrefix(token, term) : token.hasPrefix(term) {
+            if !exact { return 1 }
+            if ascii ? token.utf8.count == term.utf8.count : token == term { return 2 }
+            prefix = true
+        }
+        return prefix ? 1 : 0
+    }
+
     // for ASCII strings, the same answer as hasPrefix
     @inline(__always)
-    private static func bytesPrefix(_ s: String, _ t: String) -> Bool {
+    static func bytesPrefix(_ s: String, _ t: String) -> Bool {
         var s = s, t = t
         return s.withUTF8 { a in t.withUTF8 { b in
             a.count >= b.count && (b.isEmpty || memcmp(a.baseAddress!, b.baseAddress!, b.count) == 0)
@@ -767,7 +960,7 @@ final class Engine {
         return oneEdit(x, y)
     }
 
-    private static func oneEdit<C: RandomAccessCollection>(_ x: C, _ y: C) -> Bool where C.Element: Equatable, C.Index == Int {
+    static func oneEdit<C: RandomAccessCollection>(_ x: C, _ y: C) -> Bool where C.Element: Equatable, C.Index == Int {
         let nx = x.count, ny = y.count, n = min(nx, ny)
         var i = 0
         while i < n, x[x.startIndex + i] == y[y.startIndex + i] { i += 1 }
@@ -789,14 +982,14 @@ final class Engine {
     // how a score was made up, for the ⌥ breakdown
     struct Why {
         var name: Float = 0, meaning: Float = 0, words: Float = 0, app: Float = 0, kind: Float = 0
-        var learned: Float = 0, recent: Float = 0, similarity: Float = 0
+        var learned: Float = 0, recent: Float = 0, context: Float = 0, similarity: Float = 0
         var newest = false
 
         var text: String {
             if newest { return "newest first" }
             func f(_ v: Float) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
             return [("name", name), ("meaning", meaning), ("words", words), ("app", app), ("type", kind),
-                    ("learned", learned), ("recent", recent)].filter { abs($0.1) >= 0.05 }.map { "\($0.0) \(f($0.1))" }
+                    ("learned", learned), ("context", context), ("recent", recent)].filter { abs($0.1) >= 0.05 }.map { "\($0.0) \(f($0.1))" }
                 .joined(separator: " · ") + (similarity > 0 ? String(format: "similarity %.2f", similarity) : "")
         }
     }
@@ -873,34 +1066,23 @@ final class Engine {
     }
     #endif
 
-    // every entry's name match for a query, in entry order
-    // The file-search pass and the full pass ask for the same ones; entries are immutable, so the
-    // same array (held here, so its storage cannot be reused) and the same query give the same values.
-    private static let lexMemoLock = NSLock()
-    private static var lexMemo: (entries: [Entry], query: LexQuery, lexes: [Float])?
-
     private static func lexes(_ x: LexQuery, _ ix: Index) -> [Float] {
-        let entries = ix.entries
-        func same(_ a: [Entry]) -> Bool {
-            a.count == entries.count && a.withUnsafeBufferPointer { p in entries.withUnsafeBufferPointer { $0.baseAddress == p.baseAddress } }
-        }
-        lexMemoLock.lock()
-        if let m = lexMemo, m.query == x, same(m.entries) { lexMemoLock.unlock(); return m.lexes }
-        lexMemoLock.unlock()
-        let out = entries.withUnsafeBufferPointer { es in es.map { lex(x, $0) } }
-        lexMemoLock.lock()
-        lexMemo = (entries, x, out)
-        lexMemoLock.unlock()
+        let cache = ix.scores
+        if let last = cache.lock.withLock({ cache.last }), last.query == x { return last.values }
+        let out = parallelMap(ix.entries) { filenameScore(x, $0) }
+        cache.lock.withLock { cache.last = (x, out) }
         return out
     }
 
-    // every entry worth showing for a query, best first; empty once `stale` says nobody is waiting for it
-    private func rank(rest: String, filters: Filters, gate: Float, boosts: [String: Float], nameOnly: Bool = false, contentOnly: Bool = false,
-                      snapshot: Index? = nil, semantic: Bool = true, habits: [String: Float]? = nil, queryVector: [Float]? = nil,
-                      lexes: [Float]? = nil, stale: (() -> Bool)? = nil) -> [Ranked] {
+    // every entry worth showing for a query, best first; empty once `stale` says nobody is waiting for it.
+    // `content: false` leaves out the full-text index (names and meaning only).
+    private func rank(rest: String, filters: Filters, gate: Float, boosts: [String: Float], approximate: Bool = true, nameOnly: Bool = false, contentOnly: Bool = false,
+                      content readContent: Bool = true, snapshot: Index? = nil, semantic: Bool = true, habits: [String: Float]? = nil,
+                      queryVector: [Float]? = nil, lexes: [Float]? = nil, stale: (() -> Bool)? = nil) -> [Ranked] {
         if stale?() == true { return [] }
         let ix = snapshot ?? index
         let habit = habits ?? (learning ? Habits.shared.prior() : [:])
+        let context = learning && approximate ? Habits.shared.fileContext(in: ix) : FileContext()
         // a file that was learned and then moved or renamed keeps what was learned under its name
         func moved(_ learned: [String: Float]) -> [String: Float] {
             var out: [String: Float] = [:]
@@ -918,13 +1100,16 @@ final class Engine {
         let movedBoosts = moved(boosts), movedHabit = moved(habit), boostAt = byEntry(boosts), habitAt = byEntry(habit)
         let q = rest, listing = rest.isEmpty && !filters.isEmpty
         let lq = LexQuery.ranking(q)
-        let identifier = lq.qt.contains { $0.contains(where: { $0.isNumber }) }
-        var content: [Int: Store.ContentMatch] = [:]
+        let identifier = lq.tokenHasDigits
+        var content: [Int: Store.ContentMatch] = [:], strongest: Float = 0
         // a letter or two typed is the start of a name, not a word to look for inside files
-        if !nameOnly, contentOnly || lq.len >= 3 {
-            for match in ix.contentStore?.contentMatches(q, literal: contentOnly) ?? [] {
-                if let i = ix.byID[match.id], match.path == ix.entries[i].path, content[i] == nil { content[i] = match }
+        if readContent, !nameOnly, contentOnly || lq.len >= 3 {
+            let matches = ix.contentStore?.contentMatches(q, literal: contentOnly, stale: stale) { id, path in
+                guard let i = ix.byID[id], ix.entries[i].path == path else { return false }
+                return filters.matches(ix.entries[i])
             }
+            strongest = matches?.first?.strength ?? 0
+            for match in matches ?? [] { if let i = ix.byID[match.id] { content[i] = match } }
             if stale?() == true { return [] }
         }
 
@@ -970,13 +1155,14 @@ final class Engine {
         var out: [Ranked] = []
         ix.entries.withUnsafeBufferPointer { es in
             for i in 0..<n {
+                if i % 1024 == 0, stale?() == true { return }
                 let e = es[i]
                 let words = content[i]
                 if contentOnly && words == nil { continue }
                 if !filters.isEmpty {
                     guard filters.matches(e) else { continue }
                 }
-                let l = lexes?[i] ?? Self.lex(lq, e)
+                let l = lexes?[i] ?? (approximate ? Self.filenameScore(lq, e) : Self.lex(lq, e))
                 let boost = boostAt[i] ?? (movedBoosts.isEmpty ? 0 : movedBoosts[e.lname] ?? 0)
                 var s: Float, learned: Float = 0, why = Why()
                 if listing {
@@ -989,9 +1175,13 @@ final class Engine {
                     if nameOnly, l < 0.9 { continue }
                     // Identifier tokens must also beat a prefix name that happens to contain the query.
                     let exactIdentifier = identifier && !contentOnly
-                    why.name = l == 1 ? (exactIdentifier ? 26 : 16) : (l >= 0.95 ? (exactIdentifier ? 24 : 14) : (l >= 0.9 ? 10 : 6 * l + (l >= 0.5 && l < 0.65 ? 3 : 0)))
+                    why.name = l == 1 ? (exactIdentifier ? 26 : 16) : (l >= 0.95 ? (exactIdentifier ? 24 : 14) : (l >= 0.9 ? 10 : 6 * l + (l >= 0.56 && l < 0.65 ? 3 : 0)))
                     why.meaning = scanned ? (identifier ? 0.35 : semWeight) * min(6, sem[i]) : 0
-                    why.words = words == nil ? 0 : (identifier ? 10 : 5)
+                    if let words {
+                        // Discount weaker passages within the existing content weight.
+                        // Repeated hits cannot accumulate or overtake a strong filename.
+                        why.words = (identifier ? 10 : 5) - (strongest > 0 ? 0.45 * (1 - words.strength / strongest) : 0)
+                    }
                     s = why.name + why.meaning + why.words + min(9, boost)
                     // launching apps is what the bar is used for most: a named app outranks a file with a similar name,
                     // and a letter or two is almost always the start of an app's name
@@ -1002,6 +1192,9 @@ final class Engine {
                     learned = min(9, boost)
                     if let h = habitAt[i] ?? (movedHabit.isEmpty ? nil : movedHabit[e.lname]) { s += min(4, h); learned += min(4, h) }
                     why.learned = learned
+                    why.context = context.boost(e)
+                    learned += why.context
+                    s += why.context
                     if e.mtime > 0, e.kind.isFile {
                         let age = now - e.mtime
                         why.recent = age < 7 * 86400 ? 0.3 : (age < 30 * 86400 ? 0.15 : 0)
@@ -1014,13 +1207,8 @@ final class Engine {
                                   src: words?.src ?? (r >= 0 ? Int(ix.rowSrc[r]) : 0), learned: learned, match: words, why: why))
             }
         }
+        if stale?() == true { return [] }
         let entries = ix.entries
-        out.sort {
-            if $0.score != $1.score { return $0.score > $1.score }
-            let a = entries[$0.i], b = entries[$1.i]
-            if a.mtime != b.mtime { return a.mtime > b.mtime }
-            return a.path < b.path
-        }
         if !listing {
             // relevance decides what is worth showing; learning only orders it, so it never hides runners-up
             func relevance(_ r: Ranked) -> Float {
@@ -1033,6 +1221,12 @@ final class Engine {
                 else { topOther = max(topOther, relevance(r)) }
             }
             out.removeAll { relevance($0) < (entries[$0.i].kind.isFile ? topFile : topOther) * 0.42 }
+        }
+        out.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            let a = entries[$0.i], b = entries[$1.i]
+            if a.mtime != b.mtime { return a.mtime > b.mtime }
+            return a.path < b.path
         }
         return out
     }
@@ -1096,7 +1290,7 @@ final class Engine {
             }
         default: break
         }
-        let dir = Paths.tilde((path as NSString).deletingLastPathComponent)
+        let dir = Paths.tilde(parentPath(path))
         var sub = e.kind == .app || e.mtime == 0 ? dir : "\(dir) · \(Self.date(e.mtime))"
         // the match was inside the file: say where, and open there
         let page = r.src == Src.page.rawValue && r.loc > 1 ? Int(r.loc) : 0
@@ -1175,7 +1369,7 @@ final class Engine {
     private func pathHit(_ path: String) -> Hit {
         if let i = index.byPath[path] { return hit(Ranked(i: i, score: 0, lex: 0, loc: 0, src: 0), copies: 0) }
         // too new to be indexed yet
-        let dir = Paths.tilde((path as NSString).deletingLastPathComponent)
+        let dir = Paths.tilde(parentPath(path))
         return Hit(title: (path as NSString).lastPathComponent, subtitle: "\(dir) · \(Resolver.age(path))", icon: .file(path),
                    tag: FileOps.kind(path).label, key: path, path: path) { alt in
             let url = URL(fileURLWithPath: path)
@@ -1205,35 +1399,15 @@ final class Engine {
         return SearchResult(hits: hits, note: ref.label)
     }
 
-    private func explicitFiles(_ query: FileQuery, stale: (() -> Bool)?) -> SearchResult {
-        if let error = query.error { return SearchResult(hits: [], note: error) }
-        let ranked: [Ranked]
-        if query.pattern != nil {
-            ranked = index.entries.enumerated().filter { query.matches($0.element) }.sorted {
-                if $0.element.mtime != $1.element.mtime { return $0.element.mtime > $1.element.mtime }
-                return $0.element.path < $1.element.path
-            }.map { Ranked(i: $0.offset, score: 1, lex: 1, loc: 0, src: 0) }
-        } else {
-            // A plain exact name reached this branch through hasLiteralName. Keep it a cheap
-            // name lookup so content and meaning cannot displace the item the user named.
-            ranked = rank(rest: query.text.lowercased(), filters: query.filters, gate: 3.4, boosts: boosts(Self.norm(query.text)),
-                          nameOnly: !query.explicit, contentOnly: query.contentOnly, stale: stale).filter { query.matches(index.entries[$0.i]) }
-        }
-        var seen = Set<String>()
-        let top = ranked.filter { seen.insert(index.entries[$0.i].dupKey).inserted }.prefix(SearchResult.fileLimit)
-        var hits = top.map { hit($0, copies: 0) }
-        let files = Assistant.attachmentFiles(hits.compactMap(\.path))
-        if !files.isEmpty, !Self.launching(query.text, hits) { hits.append(Assistant.hit(query.text, files: files)) }
-        return SearchResult(hits: hits, note: query.filters.notes.joined(separator: " · "))
-    }
-
     // `calc` is the text's calculator answer when the caller already has it; `stale` ends a superseded query early
     func build(_ text: String, chips: [String] = [], calc known: CalcResult?? = nil, stale: (() -> Bool)? = nil) -> SearchResult {
         if !chips.isEmpty { return chipHits(text, chips) }
         guard !text.isEmpty else { return SearchResult(hits: []) }
         let calc = known ?? Calc.answer(text)
         let fileQuery = FileQuery(text, isCalc: calc != nil)
-        if fileQuery.explicit || Self.hasLiteralName(text, in: index) { return explicitFiles(fileQuery, stale: stale) }
+        if fileQuery.explicit || Self.hasLiteralName(text, in: index), let plan = filePlan(fileQuery, in: index) {
+            return fileResult(plan, stale: stale) ?? SearchResult(hits: [])
+        }
         let ix = index
         let q = text.lowercased()
 
@@ -1247,7 +1421,7 @@ final class Engine {
                 Toast.show("Copied \(c.title)")
             })
         }
-        if !q.contains(" "), q.range(of: "^(https?://)?[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}(/\\S*)?$", options: .regularExpression) != nil {
+        if !q.contains(" "), Rx.first(q, "^(https?://)?[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}(/\\S*)?$") != nil {
             let u = q.hasPrefix("http") ? text : "https://" + text
             out.append(Hit(title: "Open \(text)", subtitle: Sys.browserName, icon: .symbol("globe"), tag: "URL") { _ in Sys.open(u) })
         }
@@ -1277,7 +1451,7 @@ final class Engine {
         // A typed app/file name always beats an inferred action. Only consulted for plain queries, whose
         // ranking reads the text the same way, so that pass's name matches are reused when they agree.
         let strongQuery = LexQuery(q, nameTokens(q)), rankQuery = LexQuery.ranking(rest)
-        let lexes = calc == nil && filters.isEmpty && strongQuery == rankQuery ? Self.lexes(rankQuery, ix) : nil
+        let lexes = filters.isEmpty && strongQuery == rankQuery ? Self.lexes(rankQuery, ix) : nil
         func strong(_ l: Float, _ e: Entry) -> Bool { l >= 0.9 || (l >= 0.7 && e.kind == .app) }
         lazy var strongName: Bool = lexes.map { l in ix.entries.indices.contains { strong(l[$0], ix.entries[$0]) } }
             ?? ix.entries.contains { strong(Self.lex(strongQuery, $0), $0) }
@@ -1358,24 +1532,11 @@ final class Engine {
         queue.async {
             var hits: [Hit] = []
             if chips.isEmpty, !text.isEmpty {
-                let query = FileQuery(text), ix = self.index
-                var ranked: [Ranked] = []
-                if query.error != nil {
-                } else if query.pattern != nil {
-                    ranked = ix.entries.indices.filter { query.matches(ix.entries[$0]) }.sorted {
-                        let a = ix.entries[$0], b = ix.entries[$1]
-                        return a.mtime != b.mtime ? a.mtime > b.mtime : a.path < b.path
-                    }.map { Ranked(i: $0, score: 1, lex: 1, loc: 0, src: 0) }
-                } else if query.explicit || Self.hasLiteralName(text, in: ix) {
-                    ranked = self.rank(rest: query.text.lowercased(), filters: query.filters, gate: 3.4, boosts: self.boosts(Self.norm(query.text)),
-                                       nameOnly: !query.explicit, contentOnly: query.contentOnly).filter { query.matches(ix.entries[$0.i]) }
-                } else if Calc.answer(text) == nil {
-                    let (filters, rest) = Filters.parse(text, folderExists: ix.hasFolder)
-                    ranked = self.rank(rest: rest, filters: filters, gate: 3.4, boosts: self.boosts(Self.norm(text)))
+                let query = FileQuery(text)
+                if query.explicit || Self.hasLiteralName(text, in: self.index) || Calc.answer(text) == nil,
+                   let plan = self.filePlan(query, in: self.index) {
+                    hits = self.fileHits(plan, skip: SearchResult.fileLimit, limit: limit)
                 }
-                var seen = Set<String>()
-                hits = ranked.filter { ix.entries[$0.i].kind.isFile && seen.insert(ix.entries[$0.i].dupKey).inserted }
-                    .dropFirst(SearchResult.fileLimit).prefix(limit).map { self.hit($0, copies: 0) }
             }
             DispatchQueue.main.async { done(hits) }
         }

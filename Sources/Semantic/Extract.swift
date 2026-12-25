@@ -40,10 +40,6 @@ enum Extract {
         return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
 
-    static func ocr(_ cg: CGImage) -> String {
-        ocrResult(cg) ?? ""
-    }
-
     // nil means extraction failed; an empty string is a successful no-text result.
     static func ocrResult(_ cg: CGImage) -> String? {
         let req = VNRecognizeTextRequest()
@@ -121,17 +117,13 @@ enum Extract {
     }
 
     // text of each page that has any, as (1-based page, text)
-    static func pdfPages(_ url: URL, max: Int = 80) -> [(Int, String)] {
-        pdfPagesResult(url, max: max) ?? []
-    }
-
-    static func pdfPagesResult(_ url: URL, max: Int = 80) -> [(Int, String)]? {
+    static func pdfPagesResult(_ url: URL, max: Int = .max) -> [(Int, String)]? {
         guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0 else { return nil }
         guard doc.pageCount > 1 else { return [] }
         var out: [(Int, String)] = []
         for i in 0..<Swift.min(doc.pageCount, max) {
             guard let page = doc.page(at: i) else { return nil }
-            let t = (page.string ?? "").replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            let t = collapse(page.string ?? "")
             if t.count >= 80 { out.append((i + 1, String(t.prefix(2000)))) }
         }
         return out
@@ -147,10 +139,6 @@ enum Extract {
     // exact-text cap per file; PDFs are capped by pages instead
     static let contentLimit = 200_000
 
-    static func keywordPassages(_ url: URL, kind: Kind) -> [Passage] {
-        keywordPassagesResult(url, kind: kind) ?? []
-    }
-
     // Everything searchable by exact words, read once per file version. Later passes reuse
     // these rows (Indexer.storedPassages) instead of decoding, OCRing or parsing the file again.
     static func keywordPassagesResult(_ url: URL, kind: Kind) -> [Passage]? {
@@ -163,8 +151,18 @@ enum Extract {
         let ext = url.pathExtension.lowercased()
         if ext == "pdf" {
             guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0 else { return nil }
-            var passages: [Passage] = []
-            for i in 0..<min(doc.pageCount, 80) {
+            return pdfPassages(doc, startingAt: 0)
+        }
+        guard let body = textResult(url, ext: ext, limit: contentLimit) else { return nil }
+        // loc numbers the passages; 0 is the start the file's main text vector also covers
+        return split(body).enumerated().map { Passage(text: $1, src: .text, loc: Double($0)) }
+    }
+
+    // Page offsets are zero-based. Search destinations are one-based.
+    static func pdfPassages(_ doc: PDFDocument, startingAt start: Int) -> [Passage]? {
+        var passages: [Passage] = []
+        for i in min(start, doc.pageCount)..<doc.pageCount {
+            let part: Passage? = autoreleasepool {
                 guard let page = doc.page(at: i) else { return nil }
                 var text = page.string ?? ""
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).count < 12 {
@@ -172,13 +170,17 @@ enum Extract {
                     guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil), let recognized = ocrResult(cg) else { return nil }
                     text = recognized
                 }
-                passages.append(Passage(text: String(text.prefix(20000)), src: .page, loc: Double(i + 1)))
+                return Passage(text: text, src: .page, loc: Double(i + 1))
             }
-            return passages
+            guard let part else { return nil }
+            passages.append(part)
         }
-        guard let body = textResult(url, ext: ext, limit: contentLimit) else { return nil }
-        // loc numbers the passages; 0 is the start the file's main text vector also covers
-        return split(body).enumerated().map { Passage(text: $1, src: .text, loc: Double($0)) }
+        return passages
+    }
+
+    static func pdfPassagesResult(_ url: URL, startingAt start: Int) -> [Passage]? {
+        guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0 else { return nil }
+        return pdfPassages(doc, startingAt: start)
     }
 
     // ~3000-character passages cut at a space; [s] when it is short (including empty)
@@ -199,13 +201,16 @@ enum Extract {
     }
 
     static func collapse(_ s: String) -> String {
-        s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        Rx.replace(s, "\\s+", " ")
     }
 
     // the text vector's body from stored passages: the start of the document, as textResult reads it
     static func summary(_ passages: [Passage], limit: Int = 3000) -> String {
         var s = ""
-        for p in passages.sorted(by: { $0.loc < $1.loc }) where s.count < limit { s += p.text + " " }
+        for p in passages.sorted(by: { $0.loc < $1.loc }) {
+            if s.count >= limit { break }
+            s += p.text + " "
+        }
         return String(collapse(s).trimmingCharacters(in: .whitespaces).prefix(limit))
     }
 
@@ -246,14 +251,6 @@ enum Extract {
         return String(decoding: out, as: UTF8.self)
     }
 
-    static func unzipText(_ url: URL, member: String) -> String {
-        unzipTextResult(url, member: member) ?? ""
-    }
-
-    static func unzipTextResult(_ url: URL, member: String) -> String? {
-        unzipData(url, members: [member]).map { markupText(String(decoding: $0, as: UTF8.self)) }
-    }
-
     // Concatenated members (unzip wildcards allowed), at most `cap` bytes. Missing members give
     // empty data; nil means the archive itself could not be read.
     static func unzipData(_ url: URL, members: [String], cap: Int = 200_000) -> Data? {
@@ -285,8 +282,8 @@ enum Extract {
     }
 
     static func markupText(_ xml: String) -> String {
-        var s = xml.replacingOccurrences(of: "(?is)<(script|style)\\b.*?</\\1>", with: " ", options: .regularExpression)
-        s = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        var s = Rx.replace(xml, "(?is)<(script|style)\\b.*?</\\1>", " ")
+        s = Rx.replace(s, "<[^>]+>", " ")
         for (k, v) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&nbsp;", " "), ("&#160;", " "), ("&amp;", "&")] {
             s = s.replacingOccurrences(of: k, with: v)
         }
@@ -294,7 +291,7 @@ enum Extract {
     }
 
     static func captures(_ s: String, _ pattern: String) -> [String] {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let re = Rx.get(pattern) else { return [] }
         return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { m in Range(m.range(at: 1), in: s).map { String(s[$0]) } }
     }
 

@@ -7,7 +7,15 @@ private enum Watch {
     static var apps = false           // an application folder changed since the last run started
     static var missingApps: [String] = [] // apps on disk but not in the index, as of the last time the bar was opened
     static var timer: Timer?          // the one pending debounce
-    static var roots: [String] = []
+    static var live = LiveFiles()
+    static var running = Set<String>()  // events covered by the current indexing pass
+    static var roots: [String] { live.roots }
+
+    static func publish() {
+        var snapshot = live
+        snapshot.paths.formUnion(running)
+        Engine.shared.setLiveFiles(snapshot)
+    }
     static var home: DispatchSourceFileSystemObject?
     static var store: Store?          // one read-only connection for progress polling
     static let maxDirs = 400          // beyond this a full walk is cheaper than listing each folder
@@ -36,14 +44,14 @@ private enum Watch {
 // When the indexer child process runs, and how the bar learns about its progress.
 extension AppDelegate {
     // nil paths: full walk of every root (launch, hourly). Paths: rescan only those folders.
-    func startIndexer(paths: [String]? = nil) {
+    func startIndexer(paths: [String]? = nil, rebuild: Bool = false) {
         guard !indexingPaused, let exe = Bundle.main.executablePath else { return }
         guard indexer == nil else {
             // a full request waits for the current run; changed folders are still in Watch.dirs
             if paths == nil { pendingIndex = true }
             return
         }
-        var args = ["--index"]
+        var args = rebuild ? ["--index", "--full"] : ["--index"]
         if let paths {
             let list = Paths.tmp + "/changed-folders.txt"
             guard (try? paths.joined(separator: "\n").write(toFile: list, atomically: true, encoding: .utf8)) != nil else {
@@ -52,9 +60,11 @@ extension AppDelegate {
             }
             args += ["--paths", list]
         }
-        Watch.dirs.removeAll()
-        Watch.rescan = false
-        Watch.apps = false // every run lists the application folders
+        if !rebuild {
+            Watch.dirs.removeAll()
+            Watch.rescan = false
+            Watch.apps = false // every run lists the application folders
+        }
         lastIndexRun = Date()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
@@ -66,17 +76,30 @@ extension AppDelegate {
                 self.indexer = nil
                 self.progressTimer?.invalidate()
                 self.bar.status = ""
+                Watch.running.removeAll()
+                Watch.publish()
                 // a run cut short may have written rows without bumping the generation
-                self.reloadIndex(ifChanged: p.terminationReason == .exit && p.terminationStatus == 0, deferIfHidden: true)
+                if rebuild { Engine.shared.reloadIndex() }
+                else { self.reloadIndex(ifChanged: p.terminationReason == .exit && p.terminationStatus == 0, deferIfHidden: true) }
                 if self.pendingIndex { self.pendingIndex = false; self.startIndexer() }
-                else if Watch.rescan || !Watch.dirs.isEmpty || Watch.apps { self.scheduleChangedRun() }
+                else if !rebuild && (Watch.rescan || !Watch.dirs.isEmpty || Watch.apps) { self.scheduleChangedRun() }
             }
         }
-        guard (try? p.run()) != nil else { return }
+        guard (try? p.run()) != nil else {
+            if rebuild { Toast.show("✗ Could not start the indexer", seconds: 4) }
+            return
+        }
         indexer = p
+        Watch.running.formUnion(Watch.live.paths)
+        Watch.live.paths.removeAll()
+        if rebuild {
+            Toast.show("Rebuilding the index…")
+            progressTimer?.invalidate()
+            menuBar?.refresh()
+        }
         ticks = 0
         // names are published within a fraction of a second; an open bar picks them up before the first tick
-        for delay in [0.4, 1.0] {
+        for delay in [0.4, 1.0] where !rebuild {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.indexer === p else { return }
                 self.reloadIndex(ifChanged: true, deferIfHidden: true)
@@ -86,6 +109,7 @@ extension AppDelegate {
             if Watch.store == nil { Watch.store = Store(readonly: true) }
             guard let self, let s = Watch.store?.metaString("progress") else { return }
             self.bar.status = "Indexing \(s)"
+            if rebuild { return } // keep the old results until a rebuild completes
             self.ticks += 1
             // surface new results while indexing; a hidden bar catches up when it is shown
             if self.ticks == 1 || self.ticks % 8 == 0 {
@@ -109,7 +133,10 @@ extension AppDelegate {
     }
 
     func reloadIfDirty() {
-        if Watch.dirty { reloadIndex() }
+        if !indexingPaused && (!Watch.live.paths.isEmpty || !Watch.running.isEmpty) {
+            Watch.publish()
+            reloadIndex()
+        } else if Watch.dirty { reloadIndex() }
     }
 
     // One debounce for every batch of events while the bar is hidden: at least 5 s, and runs start at most
@@ -133,7 +160,7 @@ extension AppDelegate {
         else if !Watch.dirs.isEmpty || Watch.apps { startIndexer(paths: Watch.dirs.sorted()) }
     }
 
-    // The bar was just opened. Events FSEvents is still holding back (its 5 s latency) are delivered, changes
+    // The bar was just opened. Pending FSEvents are flushed, changes
     // waiting on the debounce start now, and the application folders are listed again: an app installed since
     // the last run starts one even if no file event was seen. Only folders known to have changed are listed,
     // so this costs a few directory reads however large the index is.
@@ -169,21 +196,24 @@ extension AppDelegate {
             stream = nil
         }
         let roots = Indexer.roots()
-        Watch.roots = roots
+        Watch.live = LiveFiles(roots: roots, rules: IndexRules(config.excludes ?? []))
+        Watch.packages.removeAll()
+        Watch.publish()
         watchHome()
         let cb: FSEventStreamCallback = { _, _, n, paths, flags, _ in
             // kFSEventStreamCreateFlagUseCFTypes: the paths are a CFArray of CFString
             let list = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
             let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                                kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged)
-            var dirs: [String] = [], rescan = false, apps = false
+            let changed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
+            var dirs: [String] = [], rescan = false, apps = false, fresh = false
             for i in 0..<min(n, list.count) {
                 if flags[i] & lost != 0 { rescan = true; continue }
                 let p = list[i]
                 // an app installed, removed or replaced; churn inside a bundle (updaters, caches) is not
                 if Indexer.appEntry(p) { apps = true }
                 // a file event names the item; its folder is what gets listed again
-                guard !Indexer.ignorable(p, roots: Watch.roots) else { continue }
+                guard !Indexer.ignorable(p, roots: Watch.roots, rules: Watch.live.rules) else { continue }
                 let dir = (p as NSString).deletingLastPathComponent
                 if let pkg = Watch.package(containing: p) {
                     // a package is indexed as one file, and only its direct entries change its date; churn deeper
@@ -192,13 +222,21 @@ extension AppDelegate {
                     continue
                 }
                 dirs.append(Watch.roots.contains(p) ? p : dir)
+                if flags[i] & changed != 0, Watch.live.paths.count < 1024 {
+                    Watch.live.paths.insert(p)
+                    fresh = true
+                }
+            }
+            if fresh, let app = AppDelegate.shared, app.bar.isVisible, !app.indexingPaused {
+                Watch.publish()
+                Engine.shared.reloadIndex()
             }
             AppDelegate.shared?.filesChanged(dirs, rescan: rescan, apps: apps)
         }
         let flags = kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
         // the writable application folders too (the system ones change only with macOS updates)
         let watched = roots + Indexer.appFolders.map(\.dir).filter { !$0.hasPrefix("/System/") && FileManager.default.fileExists(atPath: $0) }
-        guard let s = FSEventStreamCreate(nil, cb, nil, watched as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 5,
+        guard let s = FSEventStreamCreate(nil, cb, nil, watched as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.18,
                                           FSEventStreamCreateFlags(flags)) else { return }
         FSEventStreamSetDispatchQueue(s, .main)
         FSEventStreamStart(s)

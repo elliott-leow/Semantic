@@ -41,7 +41,7 @@ enum Assistant {
     static var appIDs: [String] { Dest.configured.appIDs }
     static var dest: Dest { Dest.configured }
     static var name: String { dest.name }
-    static var tags: Set<String> { Set(Dest.allCases.map(\.name)) }
+    static let tags = Set(Dest.allCases.map(\.name))
     // Ask rows are tagged with the destination name; Search.swift can use this instead of comparing to "ChatGPT"
     static func isAsk(_ h: Hit) -> Bool { tags.contains(h.tag) }
 
@@ -77,9 +77,10 @@ enum Assistant {
         let files = requestedFiles(files)
         let q = clean(text)
         let d = Dest.named(in: text) ?? dest
-        let app = d == dest ? prefersApp : d.appURL != nil
+        let installed = d.appURL != nil
+        let app = installed && (d != dest || config.assistant != "web")
         let place = app ? "\(d.name) app" : d.site
-        let other = d.appURL == nil ? "" : " · ⌘↩ for the \(app ? "website" : "app")"
+        let other = !installed ? "" : " · ⌘↩ for the \(app ? "website" : "app")"
         let what = files.isEmpty ? "" : (files.count == 1 ? (files[0] as NSString).lastPathComponent : "\(files.count) files") + " · "
         let title = q.isEmpty ? "Ask \(d.name) about this" : "Ask \(d.name): “\(q)”"
         // only ChatGPT's app is automated; elsewhere Return opens a draft window to paste from

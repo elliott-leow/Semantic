@@ -2,6 +2,7 @@ import Foundation
 
 // Explicit syntax bypasses calculator/assistant interpretation; plain language still uses both signals.
 struct FileQuery {
+    let input: String
     var text: String
     var filters = Filters()
     var pattern: NSRegularExpression?
@@ -15,6 +16,7 @@ struct FileQuery {
     // `isCalc`: whether the input is arithmetic, when the caller already knows
     init(_ input: String, isCalc: Bool? = nil) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.input = trimmed
         text = trimmed
         for (prefix, folders) in [("file:", false), ("folder:", true)] where text.lowercased().hasPrefix(prefix) {
             explicit = true

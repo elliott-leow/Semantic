@@ -149,9 +149,11 @@ Finder copy/paste, or drag and drop.
 
 ## Searching
 
-- **Five file suggestions maximum**: exact and normalized filename/path matches, small typos,
-  indexed text/OCR, and local semantic similarity are combined. Weak results are not added just
-  to fill five slots. Other sources and actions are separate.
+- **File results** combine names, paths, indexed text, OCR and local semantic similarity.
+  Up to five files appear initially. Show More continues the same list.
+- **Shorter searches** work for English filenames. Try `pfr` for `ProjectFinalReport.pdf`,
+  `fnl rprt` or `finrep` for `Final Report.pdf`. Longer words can tolerate two typing errors.
+  Numbered identifiers keep their digits. File commands use stricter matching.
 - **Inline preview**: the selected file appears beside the results below the search field, including
   the matching PDF page, image/document thumbnail, or plain text. Use Open, Add to bar, Reveal or
   Copy file; the preview and file rows can be dragged out. No separate Quick Look step is required.
@@ -159,12 +161,21 @@ Finder copy/paste, or drag and drop.
   `in:~/Desktop report`, `type:image`, `*.pdf`, `regex:^chapter [12]`, `grep:invoice number`.
   Filters compose; `grep:` matches a tokenized phrase in indexed content.
 - **Fast first results**: filename, typo and indexed-content matches arrive on a separate queue while
-  the local model loads or refines results. A changing result cannot silently change the selected action.
-- **Names first**: file metadata is published before expensive content extraction or model startup,
-  including source filenames in repositories. Content and semantic indexing then fill in gradually.
-  The index covers configured roots, not every file on the disk; hidden, cache, dependency and build
-  folders remain excluded. File watching is batched, so newly created files can take roughly a minute
-  to appear. PDF keyword extraction currently covers up to 80 pages per file.
+  the local model loads or refines results. App and file names are matched in memory and shown within a
+  frame of the keystroke; a slow full-text lookup (a short prefix such as `fin`, or a cold disk) fills in
+  behind them and is abandoned as soon as you type on. Return pressed before the results for what you typed
+  have arrived opens the first of them when they do (`finder⏎` in one motion). A changing result cannot
+  silently change the selected action.
+- **New files** appear by name as the bar receives file events, even during a long indexing pass.
+  Opening the bar flushes pending events. Bulk imports and missed events are reconciled by the
+  indexer. Hidden folders, dependencies, build outputs and ignored paths stay out of the index.
+- **Content searches** use each matching file's best passage, with filters applied before the
+  300-file candidate limit. Keyword search covers every PDF page, including OCR for scanned pages.
+  Older PDFs gain coverage beyond page 80 in background batches. To bound model work, new long
+  PDFs get up to 80 page embeddings sampled across the document.
+- **Working context** helps order relevant files using recently opened folders and the app in
+  front. With existing Accessibility access, Semantic can also use the active document's folder
+  and nearby project files. This document location stays in memory. Hold Option to see the score.
 
 - **Filters**: `pdfs from last week`, `screenshots from yesterday`, `images in downloads larger than 1 mb`,
   `videos`, `notes from september`. What was understood is shown under the bar.
@@ -223,11 +234,14 @@ Anything that can be computed is answered in the first row; Return copies it (`a
 
 - **Bar process** (`Semantic`): AppKit panel, no dock icon. Loads only the 176 MB text tower, and only
   while you are using it; it is freed after 5 minutes hidden. Queries combine filename/path matching and SQLite full-text search with a
-  local embedding and a scan of an int8 matrix.
+  local embedding and a scan of an int8 matrix. An owner-only `names.cache` next to the database
+  stores file and app metadata with prepared folder tokens. Each launch checks the file revision
+  and checksum, reads other sources from SQLite and falls back to the database on a cache miss.
 - **Indexer** (`Semantic --index`): a short-lived child process. It is the only thing that ever loads the
-  vision and audio encoders, and it exits when done. It walks everything at launch and hourly; file changes
-  start an incremental run over just the changed folders (`--index --paths`, debounced at least 5 s, at most
-  once a minute). If nothing changed it exits without loading a model. Failing files are retried with backoff
+  vision and audio encoders, and it exits when done. It walks everything at launch and hourly.
+  While the bar is hidden it groups changes into incremental runs over just the affected folders
+  (`--index --paths`, at most once a minute). An open bar requests a run immediately.
+  If nothing changed it exits without loading a model. Failing files are retried with backoff
   and given up after 3 attempts. With `reduceIndexingOnBattery`, image/audio/video work waits while on battery,
   in Low Power Mode or when the Mac is hot. The menu bar item pauses, resumes and rebuilds it.
 - **Extraction**: PDF, Word, PowerPoint (every slide and its notes), Keynote/Pages/Numbers (through their
@@ -302,6 +316,7 @@ open your browser only when chosen.
 ## Debugging
 
     Semantic --query-latency asprin                    # first asynchronous callback timing
+    Semantic --type-latency finder notes [--no-model]  # type each word a letter per 80 ms: when results land
     Semantic --query "ifp syllabus" "coffee near me"   # print ranked rows and intent scores
     Semantic --query "/path/a.png|turn into jpg"       # what a request about an attached file resolves to
     Semantic --do "/path/a.png|turn into jpg"          # run it

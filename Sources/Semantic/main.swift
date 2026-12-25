@@ -273,6 +273,32 @@ if let i = args.firstIndex(of: "--query-latency") {
     fflush(stdout)
     _exit(0)
 }
+if let i = args.firstIndex(of: "--type-latency") {
+    // Read-only diagnostic: each word is typed a letter at a time, 80 ms apart, against the actual index.
+    // Reports how long after the last letter the whole word's first and last results arrive, and what led each.
+    // `--no-model` leaves the text model unloaded, as after the bar has been hidden for a while.
+    let e = Engine.shared
+    e.reloadIndex()
+    e.sync {}
+    if !args.contains("--no-model") { e.warm(wait: true) }
+    for word in args[(i + 1)...] where !word.hasPrefix("--") {
+        var lastKey = Date(), arrivals: [(ms: Int, top: String)] = []
+        let prefixes = (1...max(1, word.count)).map { String(word.prefix($0)) }
+        for (n, p) in prefixes.enumerated() {
+            lastKey = Date()
+            e.search(p) { r in
+                guard p == word else { return }
+                arrivals.append((Int(Date().timeIntervalSince(lastKey) * 1000), r.hits.first?.title ?? "none"))
+            }
+            if n < prefixes.count - 1 { RunLoop.main.run(until: lastKey.addingTimeInterval(0.08)) }
+        }
+        let settle = Date().addingTimeInterval(3)
+        while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        print("\(word): " + (arrivals.isEmpty ? "no results" : arrivals.map { "\($0.ms) ms → \($0.top)" }.joined(separator: " | ")))
+    }
+    fflush(stdout)
+    _exit(0)
+}
 if let i = args.firstIndex(of: "--query") {
     // debugging aid: print what the bar would show
     let e = Engine.shared
@@ -282,15 +308,14 @@ if let i = args.firstIndex(of: "--query") {
     for q in args[(i + 1)...] where q != "--lexical" {
         // "path|request" tests a request about an attached file
         let parts = q.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        var pending: Hit?
         e.sync {
             let t = Date()
             let r = parts.count > 1 && FileManager.default.fileExists(atPath: parts[0]) ? e.build(parts[1], chips: [parts[0]]) : e.build(q)
             print("\n> \(q)   (\(Int(Date().timeIntervalSince(t) * 1000)) ms)" + (r.note.isEmpty ? "" : "   [\(r.note)]"))
             for h in r.hits { print(String(format: "  %5.2f  %-11@ %@   — %@", h.score, h.tag, h.title, h.subtitle)) }
+            pending = r.hits.first { $0.refine != nil }
         }
-        // show what the language model turns a refinable row into
-        var pending: Hit?
-        e.sync { pending = (parts.count > 1 && FileManager.default.fileExists(atPath: parts[0]) ? e.build(parts[1], chips: [parts[0]]) : e.build(q)).hits.first { $0.refine != nil } }
         if let refine = pending?.refine {
             var done = false
             refine { h in

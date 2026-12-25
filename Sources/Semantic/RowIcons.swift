@@ -120,7 +120,7 @@ enum RowIcons {
     }
 
     // Chromium browsers keep favicons in a SQLite file; a private copy is read so the live one is never locked.
-    private static var copies: [String]?
+    private static var copies: [Store]?
     private static func favicon(_ host: String) -> NSImage? {
         if copies == nil {
             let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support").path
@@ -130,7 +130,8 @@ enum RowIcons {
                 let src = base + "/" + rel, dst = Paths.tmp + "/favicons-\(i).db"
                 guard FileManager.default.fileExists(atPath: src) else { return nil }
                 try? FileManager.default.removeItem(atPath: dst)
-                return (try? FileManager.default.copyItem(atPath: src, toPath: dst)) != nil ? dst : nil
+                guard (try? FileManager.default.copyItem(atPath: src, toPath: dst)) != nil else { return nil }
+                return Store(readonly: true, path: dst)
             }
         }
         let hosts = host.hasPrefix("www.") ? [host, String(host.dropFirst(4))] : [host, "www." + host]
@@ -140,20 +141,13 @@ enum RowIcons {
         return nil
     }
 
-    private static func favicon(_ db: String, prefix: String) -> NSImage? {
-        var h: OpaquePointer?
-        guard sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { sqlite3_close(h); return nil }
-        defer { sqlite3_close(h) }
-        var st: OpaquePointer?
+    private static func favicon(_ db: Store, prefix: String) -> NSImage? {
         // a range on page_url uses its index: "/" + 1 is "0"
         let sql = "SELECT b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id=m.icon_id WHERE m.page_url >= ? AND m.page_url < ? ORDER BY b.width DESC LIMIT 1"
-        guard sqlite3_prepare_v2(h, sql, -1, &st, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(st) }
-        let T = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(st, 1, prefix, -1, T)
-        sqlite3_bind_text(st, 2, String(prefix.dropLast()) + "0", -1, T)
-        guard sqlite3_step(st) == SQLITE_ROW, let p = sqlite3_column_blob(st, 0) else { return nil }
-        let data = Data(bytes: p, count: Int(sqlite3_column_bytes(st, 0)))
-        return NSImage(data: data)
+        var image: NSImage?
+        db.run(sql, [prefix, String(prefix.dropLast()) + "0"]) { st in
+            if let p = sqlite3_column_blob(st, 0) { image = NSImage(data: Data(bytes: p, count: Int(sqlite3_column_bytes(st, 0)))) }
+        }
+        return image
     }
 }

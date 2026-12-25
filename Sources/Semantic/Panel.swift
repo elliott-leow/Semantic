@@ -160,6 +160,8 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     private var searchRequest = 0
     private var searching = false
     private var resultsCurrent: Bool { !searching && appliedQuery == field.stringValue && appliedChips == chips }
+    // Return typed before the results for the text arrived (see returnPressed)
+    private var pendingReturn: (text: String, chips: [String], alt: Bool, until: Date)?
     private let glyph = NSImageView()
     private let chip = ChipView(frame: .zero)
     private var chipW: CGFloat = 0
@@ -362,7 +364,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
                 self.openNth(n); return nil                          // ⌘1…⌘9 open that row
             }
             switch ev.keyCode {
-            case 36: self.activate(alt: true); return nil            // ⌘↩ reveal
+            case 36: self.returnPressed(alt: true); return nil       // ⌘↩ reveal
             case 8:
                 // Command-C still copies a selected range of text. Shift-Command-C always copies the file.
                 let selection = (self.panel.firstResponder as? NSTextView)?.selectedRange().length ?? 0
@@ -405,7 +407,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         }
         lastSession = nil
         // what is in front shapes what is likely wanted next, and is never itself suggested
-        Habits.shared.setContext(Sys.indexedAppPath(front?.bundleURL))
+        Habits.shared.setContext(Sys.indexedAppPath(front?.bundleURL), pid: front?.processIdentifier)
         resize()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
@@ -439,6 +441,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         cursor = -1; anchor = -1
         note = ""
         searching = false
+        pendingReturn = nil
         appliedQuery = ""
         appliedChips = []
         selectionSuppressed = false
@@ -645,7 +648,8 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         headerH = hasRows || !field.stringValue.isEmpty || searching || !note.isEmpty ? 30 : 0
         // with any file in the results the preview column stays for the whole set, so moving between
         // a file and an action never changes the list's width or the panel's height
-        split = hits.contains { $0.path != nil }
+        let files = hits.count { $0.path != nil }
+        split = files > 0
         let available = (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
         var desiredList: CGFloat = 48
         if hasRows, table.numberOfRows == lines.count {
@@ -673,7 +677,6 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         scroll.hasVerticalScroller = desiredList > listH
         previewRule.isHidden = !split
         scroll.isHidden = !hasRows
-        let files = hits.filter { $0.path != nil }.count
         summary.stringValue = searching ? "Searching…" : files > 0 ? "\(files) file match\(files == 1 ? "" : "es")" : (hasRows ? "Actions" : "No matching files")
         if !note.isEmpty { summary.stringValue += " · " + note }
         if hasRows, field.stringValue.isEmpty, chips.isEmpty, !pinned { summary.stringValue = "Suggested for now · type to search" }
@@ -1283,6 +1286,23 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         let second = bar.hits[1].path ?? "?"
         bar.openNth(2)
         out.append(("⌘2 opens the second result", ran == [second]))
+        // Return typed ahead of the results: nothing stale runs, and the first new result opens as they arrive
+        ran = []
+        bar.field.stringValue = "invoice m"
+        bar.refresh()
+        _ = bar.control(bar.field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        let nothingStale = ran.isEmpty
+        bar.apply(SearchResult(hits: hits))
+        out.append(("Return typed ahead of the results opens the first of them as they arrive", nothingStale && ran == [files[0]]))
+        ran = []
+        bar.field.stringValue = "invoice o"
+        bar.refresh()
+        _ = bar.control(bar.field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        bar.field.stringValue = "invoice ov"
+        bar.refresh()
+        bar.apply(SearchResult(hits: hits))
+        out.append(("typing on after Return drops the waiting Return", ran.isEmpty))
+        bar.hide()
         // multi-select
         ran = []
         bar.field.stringValue = "invoice"
@@ -1403,6 +1423,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     func refresh() {
         if pinned { return }
         let text = field.stringValue, files = chips
+        if let p = pendingReturn, p.text != text || p.chips != files { pendingReturn = nil }
         searchRequest += 1
         let request = searchRequest
         if appliedQuery != text || appliedChips != files {
@@ -1475,6 +1496,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         resize()
         scheduleRefine()
         announce()
+        runPendingReturn()
     }
 
     private func mergeExpanded() {
@@ -1564,7 +1586,7 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         case #selector(NSResponder.moveUp(_:)): if !recallHistory() { move(-1) }
         case #selector(NSResponder.moveDownAndModifySelection(_:)): extend(1)
         case #selector(NSResponder.moveUpAndModifySelection(_:)): extend(-1)
-        case #selector(NSResponder.insertNewline(_:)): activate(alt: false)
+        case #selector(NSResponder.insertNewline(_:)): returnPressed(alt: false)
         case #selector(NSResponder.cancelOperation(_:)): hide()
         case #selector(NSResponder.insertTab(_:)):
             // put the selected file(s) into the bar, to act on them
@@ -1620,6 +1642,27 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         guard resultsCurrent, hits.indices.contains(n - 1), let r = row(of: n - 1) else { return }
         selectRow(r)
         activate(alt: false)
+    }
+
+    // "finder⏎" typed in one motion: Return can come before the results for "finder" do. The rows on screen
+    // are for an earlier text and never run (see activate); instead Return is kept and runs on the results
+    // for this text as they arrive, as if pressed a moment later. Typing on, hiding or 2 s passing drops it.
+    // Only the keyboard queues: a click is aimed at a row that is on screen.
+    private func returnPressed(alt: Bool) {
+        if searching, !pinned, !resultsCurrent {
+            pendingReturn = (field.stringValue, chips, alt, Date().addingTimeInterval(2))
+            return
+        }
+        activate(alt: alt)
+    }
+
+    // after results are applied: run a Return that was waiting for them
+    private func runPendingReturn() {
+        guard let p = pendingReturn else { return }
+        guard p.text == field.stringValue, p.chips == chips, Date() < p.until else { pendingReturn = nil; return }
+        guard resultsCurrent, selectedHit != nil || !selectedFiles.isEmpty else { return }
+        pendingReturn = nil
+        activate(alt: p.alt)
     }
 
     private func activate(alt: Bool) {
@@ -1700,9 +1743,11 @@ final class BarController: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
             v.icon.contentTintColor = .secondaryLabelColor
         case .file(let path):
             v.icon.contentTintColor = nil
-            v.icon.image = thumbs.object(forKey: path as NSString) ?? RowIcons.icon(forFile: path)
-            let k = Extract.kind(ext: (path as NSString).pathExtension.lowercased())
-            if [.image, .video, .doc].contains(k), thumbs.object(forKey: path as NSString) == nil { thumbnail(path) }
+            if let image = thumbs.object(forKey: path as NSString) { v.icon.image = image }
+            else {
+                v.icon.image = RowIcons.icon(forFile: path)
+                if [.image, .video, .doc].contains(Extract.kind(ext: (path as NSString).pathExtension.lowercased())) { thumbnail(path) }
+            }
         }
         return v
     }

@@ -174,17 +174,4 @@ enum Resolver {
         r.label = files.count > 1 ? "Using your \(files.count) newest \(one)s" : "Using your newest \(one): \(name) · \(age(files[0]))"
         return r
     }
-
-    // a phrase the language model pulled out ("organic chemistry lab manual", "most recent screenshot") -> file
-    static func resolve(_ phrase: String) -> [String] {
-        if let r = extract(phrase), !r.files.isEmpty { return r.files }
-        if let r = extract("my " + phrase), !r.files.isEmpty { return r.files }
-        return Engine.shared.bestFile(phrase, strong: true).map { [$0] } ?? []
-    }
-
-    static let fileWords = try! NSRegularExpression(pattern: "\\b(screenshots?|photos?|images?|pictures?|pdfs?|files?|docs?|documents?|downloads?|recordings?|videos?|slides|papers?|essays?|reports?|resume|cv|syllabus|notes|spreadsheets?|presentations?|homework|assignment|manual|handout|lecture|transcript|invoice|receipt)\\b", options: [.caseInsensitive])
-
-    static func mentionsAFile(_ text: String) -> Bool {
-        fileWords.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-    }
 }

@@ -28,7 +28,7 @@ enum Indexer {
     static let sourceInterval: Double = 3600
 
     static func roots() -> [String] {
-        let rules = IndexRules.shared
+        let rules = IndexRules(config.excludes ?? [])
         if let r = config.roots { return r.map { ($0 as NSString).expandingTildeInPath }.filter { !rules.excluded($0) } }
         let fm = FileManager.default
         return ((try? fm.contentsOfDirectory(atPath: Paths.home)) ?? []).sorted().compactMap { n in
@@ -107,8 +107,8 @@ enum Indexer {
 
     // A cheap, string-only filter for the bar's file watcher: changes under hidden, dependency or
     // excluded folders (or the index itself) never schedule a run.
-    static func ignorable(_ path: String, roots: [String]) -> Bool {
-        if path == Paths.support || path.hasPrefix(Paths.support + "/") || IndexRules.shared.excluded(path) { return true }
+    static func ignorable(_ path: String, roots: [String], rules: IndexRules = .shared) -> Bool {
+        if path == Paths.support || path.hasPrefix(Paths.support + "/") || rules.excluded(path) { return true }
         guard let base = roots.filter({ path == $0 || path.hasPrefix($0 + "/") }).max(by: { $0.count < $1.count }) else { return true }
         return path.dropFirst(base.count).split(separator: "/").contains { $0.hasPrefix(".") || skipDirs.contains(String($0)) || $0.hasSuffix(".egg-info") }
     }
@@ -130,6 +130,7 @@ enum Indexer {
         }
         guard let st = start(root, roots: roots, rules: rules) else { return [] }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .contentModificationDateKey, .fileSizeKey]
+        let keySet = Set(keys)
         let resolved = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
         func spelled(_ u: URL) -> String { u.path.hasPrefix(resolved + "/") ? root + u.path.dropFirst(resolved.count) : u.path }
         guard let en = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys,
@@ -142,7 +143,7 @@ enum Indexer {
         var ignores = st.ignores
         let homeDepth = Paths.home.split(separator: "/").count
         for case let url as URL in en {
-            guard let rv = try? url.resourceValues(forKeys: Set(keys)) else { onError?(spelled(url)); continue }
+            guard let rv = try? url.resourceValues(forKeys: keySet) else { onError?(spelled(url)); continue }
             // spelled under `root` as given: enumerator URLs drop a /private prefix, which would break prefix rules
             let name = url.lastPathComponent, path = root + "/" + url.pathComponents.suffix(en.level).joined(separator: "/")
             if let r = repo, !path.hasPrefix(r + "/") { repo = nil }
@@ -168,7 +169,7 @@ enum Indexer {
                 continue
             }
             let ext = url.pathExtension.lowercased()
-            let kind = rv.isPackage == true && Extract.kind(ext: ext) == .other ? Kind.other : Extract.kind(ext: ext)
+            let kind = Extract.kind(ext: ext)
             let size = rv.fileSize ?? 0
             // Every visible file gets cheap metadata. Keep expensive content work selective.
             // .key is both a private key and a Keynote deck; decks are packages or far larger than any key
@@ -182,7 +183,7 @@ enum Indexer {
 
     static func clean(_ name: String) -> String {
         let base = (name as NSString).deletingPathExtension
-        return base.replacingOccurrences(of: "[_\\-.]+", with: " ", options: .regularExpression)
+        return Rx.replace(base, "[_\\-.]+", " ")
     }
 
     // (title, body, snippet) for the text vector; `stored` is this file version's exact-text passages, when already extracted
@@ -300,6 +301,60 @@ enum Indexer {
         return true
     }
 
+    // Queue legacy PDFs once, then add later pages in batches without re-embedding vectors.
+    // Some pages have no text, so stored row counts cannot establish PDF length.
+    static func backfillPDFs(_ store: Store, now: Double, limit: Int = 500, seconds: Double = 120, progress: IndexProgress? = nil) -> Bool {
+        store.exec("CREATE TABLE IF NOT EXISTS pdf_backfill(id INTEGER PRIMARY KEY, path TEXT, mtime REAL, size INTEGER, retryAt REAL DEFAULT 0)")
+        if store.metaString("pdfFullTextBackfill") == nil {
+            store.exec("BEGIN")
+            store.run("""
+                INSERT OR IGNORE INTO pdf_backfill(id,path,mtime,size)
+                SELECT f.id,f.path,f.mtime,f.size FROM files f WHERE f.kind=? AND f.textIndexed=1 AND f.state NOT IN (2,4)
+                  AND lower(f.path) LIKE '%.pdf'
+                """, [Kind.doc.rawValue])
+            store.setMeta("pdfFullTextBackfill", string: "1")
+            store.exec("COMMIT")
+        }
+        store.exec("DELETE FROM pdf_backfill WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.id=pdf_backfill.id AND f.path=pdf_backfill.path AND f.mtime=pdf_backfill.mtime AND f.size=pdf_backfill.size)")
+        var pending: [(Int64, String, Double, Int64)] = []
+        store.run("""
+            SELECT f.id,f.path,f.mtime,f.size FROM pdf_backfill q JOIN files f ON f.id=q.id
+            WHERE q.retryAt<=? AND f.textIndexed=1 ORDER BY q.id LIMIT ?
+            """, [now, limit]) { st in
+            pending.append((sqlite3_column_int64(st, 0), colText(st, 1), sqlite3_column_double(st, 2), sqlite3_column_int64(st, 3)))
+        }
+        var wrote = false
+        let deadline = Date().timeIntervalSince1970 + seconds
+        if !pending.isEmpty { progress?.begin("PDF text", total: pending.count); progress?.tick(0, force: true) }
+        for (index, (id, path, mtime, size)) in pending.enumerated() {
+            if Date().timeIntervalSince1970 >= deadline { break }
+            defer { progress?.tick(index + 1) }
+            autoreleasepool {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                let before = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970
+                let bytes = (attrs?[.size] as? NSNumber)?.int64Value
+                // A changed file is handled by normal indexing, never append text from a different version.
+                if let before, let bytes, (before != mtime || bytes != size) {
+                    store.run("DELETE FROM pdf_backfill WHERE id=?", [id]); return
+                }
+                guard let before, let bytes,
+                      let parts = Extract.pdfPassagesResult(URL(fileURLWithPath: path), startingAt: 80),
+                      let after = try? FileManager.default.attributesOfItem(atPath: path),
+                      (after[.modificationDate] as? Date)?.timeIntervalSince1970 == before,
+                      (after[.size] as? NSNumber)?.int64Value == bytes else {
+                    store.run("UPDATE pdf_backfill SET retryAt=? WHERE id=?", [now + 3600, id]); return
+                }
+                store.exec("BEGIN")
+                store.run("DELETE FROM content WHERE rowid IN (SELECT id FROM content_content WHERE c0=? AND c2=? AND CAST(c3 AS REAL)>80)", [id, Src.page.rawValue])
+                for p in parts { store.addContent(id, p.text, src: p.src, loc: p.loc) }
+                store.run("DELETE FROM pdf_backfill WHERE id=?", [id])
+                store.exec("COMMIT")
+                wrote = true
+            }
+        }
+        return wrote
+    }
+
     static let passageVectors = 16
 
     // `stored` (this version's exact-text passages) saves a second OCR or PDF read
@@ -339,7 +394,9 @@ enum Indexer {
             }
         case .doc where url.pathExtension.lowercased() == "pdf":
             guard let pages = stored.map(Extract.pdfPages) ?? Extract.pdfPagesResult(url) else { return nil }
-            for (page, text) in pages {
+            // Bound model calls while covering the whole document, including its end.
+            let selected = pages.count <= 80 ? pages : (0..<80).map { pages[$0 * (pages.count - 1) / 79] }
+            for (page, text) in selected {
                 guard let v = embedder.document(title: "\(title) page \(page)", body: text) else { return nil }
                 vectors.append(MediaVector(src: .page, data: quantize(v), loc: Double(page)))
             }
@@ -400,7 +457,8 @@ enum Indexer {
 
         var full = full
         if full || store.metaString("model") != modelTag {
-            store.exec("DELETE FROM content; DELETE FROM vecs; DELETE FROM files;")
+            store.exec("DELETE FROM content; DELETE FROM vecs; DELETE FROM files; DROP TABLE IF EXISTS pdf_backfill;")
+            store.setMeta("pdfFullTextBackfill", string: nil)
             store.setMeta("model", string: modelTag)
             full = true
             wrote = true
@@ -432,14 +490,13 @@ enum Indexer {
             loadOld()
         }
 
-        var cands: [Cand] = []
         // Preserve only paths whose enumeration failed; a readable empty root means deletion.
         var blind: [String] = []
         // incremental: the folders listed this run; only their direct entries (and vanished subfolders) may be deleted
         var scanned = Set<String>()
         // Every run lists the application folders, not just full walks: an app installed since the last walk
         // is openable after the next run of any kind. Only this listing makes app rows, so it is their authority.
-        cands = apps()
+        var cands = apps()
         if incremental {
             for d in pathSet where listed.contains(d) {
                 scanned.insert(d)
@@ -471,7 +528,8 @@ enum Indexer {
         }
 
         var seen = Set<String>()
-        cands = cands.filter { seen.insert($0.path).inserted }.sorted { $0.mtime > $1.mtime }
+        seen.reserveCapacity(cands.count)
+        cands.removeAll { !seen.insert($0.path).inserted }
 
         let blindSet = Set(blind)
         let isBlind = { (p: String) in blindSet.contains(p) || inside(p, blindSet) }
@@ -491,10 +549,12 @@ enum Indexer {
         }
         store.exec("COMMIT")
 
-        let todo = cands.map { ($0, $0.sourceRevision) }.filter { c, revision in
-            guard let o = old[c.path] else { return true }
-            return o.mtime != c.mtime || o.size != c.size || o.revision != revision
-        }
+        // Unchanged items need neither a second candidate array nor a date sort.
+        let todo = cands.compactMap { c -> (Cand, String)? in
+            let revision = c.sourceRevision
+            if let o = old[c.path], o.mtime == c.mtime, o.size == c.size, o.revision == revision { return nil }
+            return (c, revision)
+        }.sorted { $0.0.mtime > $1.0.mtime }
         if !todo.isEmpty { wrote = true }
         // Publish names first, before loading a model or extracting any content.
         // state: 3 = text pending, 4 = metadata only, 0 = media pending, 1 = complete, 2 = clipboard.
@@ -569,6 +629,8 @@ enum Indexer {
             }
             progress.tick(i + 1)
         }
+
+        if backfillPDFs(store, now: now, progress: progress) { wrote = true }
 
         var textPending: [(Int64, Cand, Int, Bool)] = []
         store.run("SELECT id,path,name,kind,mtime,size,snippet,attempts,textIndexed FROM files WHERE state=3 AND retryAt<=? ORDER BY mtime DESC", [now]) { st in

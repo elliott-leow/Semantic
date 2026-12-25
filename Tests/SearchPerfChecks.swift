@@ -107,6 +107,34 @@ enum SearchPerfChecks {
         }
         check("path filters work out their prefix once and match as before", prefixSame)
 
+        // Cross the parallel loading threshold, including a tie and a duplicate across page boundaries.
+        let catalog = Store(path: ":memory:")!
+        catalog.exec("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8200)
+            INSERT INTO files(id,path,name,kind,mtime,size)
+            SELECT i,'/Work/'||i||'.pdf',i||'.pdf',4,i,123 FROM n;
+            INSERT INTO files(path,name,kind,mtime,size) VALUES
+            ('/Work/8196 (1).pdf','8196 (1).pdf',4,8196,123),('/Work/Café.pdf','Café.pdf',4,8196,123);
+            """)
+        let original = Index.load(store: catalog)
+        let pages = Engine(index: original)
+        let expected = ["8200", "8199", "8198", "8197", "8196 (1)", "Café", "8195"].map { $0 + ".pdf" }
+        for text in ["*.pdf", "ext:pdf in:work", "regex:pdf$"] {
+            let first = pages.build(text).hits.filter { $0.path != nil }.map(\.title)
+            var next: [String]?
+            pages.moreFiles(text, limit: 2) { next = $0.map(\.title) }
+            let deadline = Date().addingTimeInterval(2)
+            while next == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            check("date order, ties and duplicate suppression across pages for \(text)", first + (next ?? []) == expected)
+        }
+        catalog.exec("DELETE FROM files WHERE id=1; UPDATE files SET mtime=9000 WHERE id=2")
+        let spelling = "Cafe\u{301}.pdf"
+        catalog.run("UPDATE files SET name=?, path=? WHERE id=8202", [spelling, "/Work/" + spelling])
+        let refreshed = Index.load(store: catalog, previous: original)
+        check("reload reuses only unchanged entries after ids shift", refreshed.entries[1] === original.entries[2] &&
+              refreshed.entries[0] !== original.entries[1] && refreshed.newestFiles.first == 0 && refreshed.byID[1] == nil)
+        check("reload retains exact Unicode spelling", refreshed.entries.last?.name.utf8.elementsEqual(spelling.utf8) == true)
+
         // rows by entry, and vectors added in place
         check("rows by entry match a scan of every row", ix.entries.indices.allSatisfy { i in ix.rows(of: i) == (0..<ix.rows).filter { Int(ix.rowEntry[$0]) == i } })
         let plain = ix.byPath["/p/Work/Report Draft 2.pdf"]!, embedded = ix.byPath["/p/Work/report.pdf"]!
@@ -127,6 +155,23 @@ enum SearchPerfChecks {
         check("FTS operators in a query stay plain words", db.contentMatches("invoice\" OR * NEAR(").isEmpty && db.contentMatches("\"").isEmpty)
         let m = db.contentMatches("payment invo").first
         check("excerpts are read for the shown match only", m.map { db.excerpt($0).contains("«") } == true)
+        check("content matches carry their passage's page", m?.src == Src.page.rawValue && m?.loc == 2 && m?.path == "/p/Downloads/invoice-48291.pdf")
+
+        // a query typed past stops reading part-way, and the connection stays usable
+        check("a superseded content query returns nothing", db.contentMatches("payment invo", stale: { true }).isEmpty)
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000) SELECT count(*) FROM c"
+        var finished = false
+        let slowStart = Date()
+        db.interruptible(when: { Date().timeIntervalSince(slowStart) > 0.01 }) { db.run(slow) { _ in finished = true } }
+        check("a superseded statement is interrupted part-way", !finished && Date().timeIntervalSince(slowStart) < 1)
+        var nestedFinished = false
+        let nestedStart = Date()
+        db.interruptible(when: { Date().timeIntervalSince(nestedStart) > 0.01 }) {
+            _ = db.contentMatches("payment invo", stale: { false })  // an inner scope ends…
+            db.run(slow) { _ in nestedFinished = true }              // …and the outer one still applies
+        }
+        check("an inner interruptible scope restores the outer one", !nestedFinished && Date().timeIntervalSince(nestedStart) < 1)
+        check("an interrupted connection keeps answering", !db.contentMatches("payment invo").isEmpty)
 
         // ranking: score breakdown, cancellation
         let e = Engine(index: Index.load(store: db))

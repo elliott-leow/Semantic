@@ -6,18 +6,21 @@ private let TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 final class Store {
     private var db: OpaquePointer?
     private let writable: Bool
-    static let schema: Int32 = 2
+    static let schema: Int32 = 3
     private static let optimizeLock = NSLock()
     private static var optimized = 0.0
     private var statements: [String: OpaquePointer] = [:]
     private let cacheLock = NSLock()
 
     init?(readonly: Bool = false, path: String = Paths.db) {
-        let flags = readonly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        // A WAL database may have no -shm after a clean shutdown. SQLite needs
+        // permission to recreate it even for a query-only connection.
+        let flags = readonly ? SQLITE_OPEN_READWRITE : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
         writable = !readonly
         guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK else { sqlite3_close(db); return nil }
         sqlite3_busy_timeout(db, 5000)
-        if !readonly {
+        if readonly { exec("PRAGMA query_only=ON") }
+        else {
             exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             migrate()
         }
@@ -50,6 +53,18 @@ final class Store {
         // 2: a file's passages are found through this index. FTS5 keeps file_id in its content table
         // without one, so every delete or re-read of one file's text scanned all stored text (hundreds of MB).
         exec("CREATE INDEX IF NOT EXISTS content_file ON content_content(c0)")
+        // Invalidate even if a writer exits between a file commit and its generation notification.
+        let last = Kind.folder.rawValue
+        exec("CREATE INDEX IF NOT EXISTS nonfiles ON files(id) WHERE kind > \(last)")
+        exec("INSERT OR IGNORE INTO meta VALUES('fileStamp',randomblob(16))")
+        for (op, event, condition) in [("add", "INSERT", "NEW.kind <= \(last)"),
+                                       ("remove", "DELETE", "OLD.kind <= \(last)"),
+                                       ("change", "UPDATE OF id,path,name,kind,mtime,size", "OLD.kind <= \(last) OR NEW.kind <= \(last)")] {
+            exec("""
+                CREATE TRIGGER IF NOT EXISTS names_\(op) AFTER \(event) ON files WHEN \(condition)
+                BEGIN UPDATE meta SET v=randomblob(16) WHERE k='fileStamp'; END;
+                """)
+        }
         exec("PRAGMA user_version=\(Self.schema)")
     }
 
@@ -79,6 +94,11 @@ final class Store {
 
     // binds Int/Int64/Double/String/Data; calls row for each result row
     func run(_ sql: String, _ args: [Any] = [], row: ((OpaquePointer) -> Void)? = nil) {
+        scan(sql, args, until: nil, row: row)
+    }
+
+    @discardableResult
+    func scan(_ sql: String, _ args: [Any], until stop: (() -> Bool)?, row: ((OpaquePointer) -> Void)?) -> Bool {
         // a cached statement is taken out while it runs, so a nested run of the same SQL prepares its own
         cacheLock.lock()
         var st = statements.removeValue(forKey: sql)
@@ -86,9 +106,9 @@ final class Store {
         if st == nil, sqlite3_prepare_v2(db, sql, -1, &st, nil) != SQLITE_OK || st == nil {
             log("sqlite prepare: \(String(cString: sqlite3_errmsg(db))) in \(sql.prefix(80))")
             sqlite3_finalize(st)
-            return
+            return false
         }
-        guard let st else { return }
+        guard let st else { return false }
         defer {
             sqlite3_reset(st)
             sqlite3_clear_bindings(st)
@@ -109,8 +129,13 @@ final class Store {
             }
         }
         var rc = sqlite3_step(st)
-        while rc == SQLITE_ROW { row?(st); rc = sqlite3_step(st) }
-        if rc != SQLITE_DONE { log("sqlite step: \(String(cString: sqlite3_errmsg(db))) in \(sql.prefix(80))") }
+        while rc == SQLITE_ROW {
+            row?(st)
+            if stop?() == true { return true }
+            rc = sqlite3_step(st)
+        }
+        if rc != SQLITE_DONE, rc != SQLITE_INTERRUPT { log("sqlite step: \(String(cString: sqlite3_errmsg(db))) in \(sql.prefix(80))") }
+        return rc == SQLITE_DONE
     }
 
     var lastID: Int64 { sqlite3_last_insert_rowid(db) }
@@ -140,6 +165,7 @@ final class Store {
         let loc: Float
         let row: Int64          // content rowid, for its excerpt
         let expression: String  // the MATCH it came from
+        let strength: Float
     }
 
     func addContent(_ id: Int64, _ text: String, src: Src = .text, loc: Double = 0) {
@@ -148,8 +174,9 @@ final class Store {
     }
 
     // Best passage per match first. Excerpts are left to `excerpt`: highlighting every candidate costs
-    // far more than finding them, and only the few shown need one.
-    func contentMatches(_ query: String, literal: Bool = false) -> [ContentMatch] {
+    // far more than finding them, and only the few shown need one. `stale` abandons the query part-way.
+    func contentMatches(_ query: String, literal: Bool = false, stale: (() -> Bool)? = nil,
+                        include: ((Int64, String) -> Bool)? = nil) -> [ContentMatch] {
         let terms = Array(nameTokens(query).filter { literal || !stopwords.contains($0) }.prefix(24))
         guard !terms.isEmpty else { return [] }
         // Quotes bind words as data, so user input cannot inject FTS operators.
@@ -157,12 +184,48 @@ final class Store {
         let expression = literal ? "\"" + terms.joined(separator: " ") + "\"" : terms.enumerated().map { i, t in
             "\"" + t + "\"" + (i == terms.count - 1 && t.count >= 3 ? "*" : "")
         }.joined(separator: " AND ")
-        var result: [ContentMatch] = []
-        run("SELECT file_id,src,loc,content.rowid,f.path FROM content JOIN files f ON f.id=content.file_id WHERE content MATCH ? ORDER BY bm25(content) LIMIT 300", [expression]) { st in
-            result.append(ContentMatch(id: sqlite3_column_int64(st, 0), path: colText(st, 4), src: Int(sqlite3_column_int(st, 1)),
-                                       loc: Float(sqlite3_column_double(st, 2)), row: sqlite3_column_int64(st, 3), expression: expression))
+        var result: [ContentMatch] = [], seen = Set<Int64>()
+        // Stream rowids in BM25 order. OFFSET prevents flattening so metadata
+        // lookups stop after the first 300 distinct eligible files.
+        _ = interruptible(when: stale) {
+            scan("""
+                SELECT c.c0, c.c2, c.c3, m.id, f.path, m.score FROM
+                    (SELECT rowid AS id, bm25(content) AS score FROM content WHERE content MATCH ?
+                     ORDER BY score LIMIT -1 OFFSET 0) m
+                CROSS JOIN content_content c ON c.id=m.id CROSS JOIN files f ON f.id=c.c0
+                """, [expression], until: { result.count == 300 }) { st in
+                let id = sqlite3_column_int64(st, 0)
+                guard seen.insert(id).inserted else { return }
+                let path = colText(st, 4)
+                guard include?(id, path) != false else { return }
+                result.append(ContentMatch(id: id, path: path, src: Int(sqlite3_column_int(st, 1)),
+                                           loc: Float(sqlite3_column_double(st, 2)), row: sqlite3_column_int64(st, 3), expression: expression,
+                                           strength: -Float(sqlite3_column_double(st, 5))))
+            }
         }
-        return result
+        return stale?() == true ? [] : result
+    }
+
+    // Statements started inside `body` stop early (SQLITE_INTERRUPT) once `stale` returns true, so a search
+    // the user has typed past stops reading instead of holding up the next one. Scopes nest.
+    private final class Interrupt { var stale: (() -> Bool)? }
+    private let interrupt = Interrupt()
+
+    func interruptible<T>(when stale: (() -> Bool)?, _ body: () -> T) -> T {
+        guard let stale else { return body() }
+        let outer = interrupt.stale
+        interrupt.stale = stale
+        if outer == nil {
+            sqlite3_progress_handler(db, 1000, { ctx in
+                guard let ctx else { return 0 }
+                return Unmanaged<Interrupt>.fromOpaque(ctx).takeUnretainedValue().stale?() == true ? 1 : 0
+            }, Unmanaged.passUnretained(interrupt).toOpaque())
+        }
+        defer {
+            interrupt.stale = outer
+            if outer == nil { sqlite3_progress_handler(db, 0, nil, nil) }
+        }
+        return body()
     }
 
     func excerpt(_ m: ContentMatch) -> String {

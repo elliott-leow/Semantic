@@ -149,13 +149,14 @@ mkdir -p $BUILD/obj $APP/Contents/MacOS
 quiet $BUILD/compile.log clang++ -std=c++17 -O3 -mmacosx-version-min=14.0 -c Sources/shim/sb_embed.cpp -o $BUILD/obj/sb_embed.o \
     -I$L/include -I$L/ggml/include -I$L/tools/mtmd
 
+# The app links the model engine statically and exports no API to other binaries.
 quiet $BUILD/compile.log swiftc -O -wmo -swift-version 5 -target arm64-apple-macos14.0 \
     -import-objc-header Sources/shim/sb_embed.h Sources/Semantic/*.swift ${SWIFT_EXTRA[@]+"${SWIFT_EXTRA[@]}"} $BUILD/obj/sb_embed.o \
     $L/build/tools/mtmd/libmtmd.a $L/build/src/libllama.a $L/build/ggml/src/libggml.a \
     $L/build/ggml/src/libggml-cpu.a $L/build/ggml/src/ggml-metal/libggml-metal.a \
     $L/build/ggml/src/ggml-blas/libggml-blas.a $L/build/ggml/src/libggml-base.a \
     -lc++ -lsqlite3 -framework Accelerate -framework EventKit -framework Contacts -framework Metal -framework MetalKit \
-    -Xlinker -dead_strip -o $APP/Contents/MacOS/Semantic
+    -Xlinker -dead_strip -Xlinker -no_exported_symbols -o $APP/Contents/MacOS/Semantic
 strip -x $APP/Contents/MacOS/Semantic
 cp Info.plist $APP/Contents/Info.plist
 

@@ -8,7 +8,7 @@ struct Filters {
     var after: Double?
     var before: Double?
     var pathPrefix: String? { didSet { prefixKey = pathPrefix.map(Self.prefixKey) } }
-    var folder: String? { didSet { folderKey = folder.map { "/" + $0 + "/" } } }
+    var folder: String? { didSet { folderKey = folder.map { "/" + $0.lowercased() + "/" } } }
     // worked out once per query, not per entry
     private var prefixKey: (absolute: Bool, key: String)?
     private var folderKey: String?
@@ -24,9 +24,10 @@ struct Filters {
         if let after, e.mtime < after { return false }
         if let before, e.mtime >= before { return false }
         if let prefixKey {
-            if prefixKey.absolute ? !e.lpath.hasPrefix(prefixKey.key) : !e.lpath.contains(prefixKey.key) { return false }
+            if prefixKey.absolute { if !e.lpath.hasPrefix(prefixKey.key) { return false } }
+            else if !(e.asciiPath ? Engine.bytesContain(e.lpath, prefixKey.key) : e.lpath.contains(prefixKey.key)) { return false }
         }
-        if let folderKey, e.path.range(of: folderKey, options: .caseInsensitive) == nil { return false }
+        if let folderKey, !(e.asciiPath ? Engine.bytesContain(e.lpath, folderKey) : e.path.range(of: folderKey, options: .caseInsensitive) != nil) { return false }
         if let minSize, e.size < minSize { return false }
         if let maxSize, e.size > maxSize || e.size == 0 { return false }
         return true

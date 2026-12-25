@@ -21,7 +21,7 @@ struct IndexRules {
     }
 
     func excluded(_ path: String) -> Bool {
-        let name = (path as NSString).lastPathComponent
+        lazy var name = (path as NSString).lastPathComponent
         return prefixes.contains { path == $0 || path.hasPrefix($0 + "/") } ||
             globs.contains { fnmatch($0, $0.contains("/") ? path : name, 0) == 0 }
     }

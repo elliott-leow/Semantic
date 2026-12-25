@@ -47,6 +47,22 @@ enum IndexRetryChecks {
             let context = CGContext(consumer: CGDataConsumer(url: pdf as CFURL)!, mediaBox: &box, nil)!
             context.beginPDFPage(nil); context.endPDFPage(); context.closePDF()
             check("valid single-page PDF needs no page vectors", Extract.pdfPagesResult(pdf)?.isEmpty == true)
+            let longPDF = dir.appendingPathComponent("long.pdf")
+            var longBox = CGRect(x: 0, y: 0, width: 600, height: 800)
+            let longContext = CGContext(consumer: CGDataConsumer(url: longPDF as CFURL)!, mediaBox: &longBox, nil)!
+            for page in 1...85 {
+                longContext.beginPDFPage(nil)
+                let ns = NSGraphicsContext(cgContext: longContext, flipped: false)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ns
+                ("Page \(page) searchable words " + (page == 85 ? "quokkamigration" : "ordinary document text"))
+                    .draw(at: NSPoint(x: 20, y: 700), withAttributes: [.font: NSFont.systemFont(ofSize: 14)])
+                NSGraphicsContext.restoreGraphicsState()
+                longContext.endPDFPage()
+            }
+            longContext.closePDF()
+            let longParts = Extract.keywordPassagesResult(longPDF, kind: .doc)
+            check("PDF extraction reaches later pages with exact destinations", longParts?.count == 85 && longParts?.last?.loc == 85 && longParts?.last?.text.contains("quokkamigration") == true)
             let brokenAudio = dir.appendingPathComponent("broken.wav")
             try Data([0]).write(to: brokenAudio)
             check("invalid audio stays retryable", Extract.audioSegmentsResult(brokenAudio) == nil)
@@ -77,6 +93,19 @@ enum IndexRetryChecks {
                 store.run("SELECT snippet FROM files WHERE id=?", [id]) { value = colText($0, 0) }
                 return value
             }
+            let attrs = try fm.attributesOfItem(atPath: longPDF.path)
+            store.run("INSERT INTO files(path,name,kind,mtime,size,state,textIndexed) VALUES(?,?,?,?,?,1,1)",
+                      [longPDF.path, "long.pdf", Kind.doc.rawValue, (attrs[.modificationDate] as! Date).timeIntervalSince1970, (attrs[.size] as! NSNumber).int64Value])
+            let pdfID = store.lastID
+            // A blank page 80 leaves no stored row; a previous retry may already have a tail.
+            for part in (longParts ?? []).prefix(79) { store.addContent(pdfID, part.text, src: part.src, loc: part.loc) }
+            if let tail = longParts?.last { store.addContent(pdfID, tail.text, src: tail.src, loc: tail.loc) }
+            store.run("INSERT INTO vecs(file_id,src,v,loc) VALUES(?,?,?,?)", [pdfID, Src.page.rawValue, Data([1]), 1.0])
+            let didBackfill = Indexer.backfillPDFs(store, now: Date().timeIntervalSince1970)
+            let found = store.contentMatches("quokkamigration")
+            var vectorCount = 0
+            store.run("SELECT count(*) FROM vecs WHERE file_id=?", [pdfID]) { vectorCount = Int(sqlite3_column_int($0, 0)) }
+            check("legacy PDF backfill adds later page once and retains vectors", didBackfill && found.count == 1 && found.first?.loc == 85 && vectorCount == 1 && !Indexer.backfillPDFs(store, now: Date().timeIntervalSince1970) && store.contentMatches("quokkamigration").count == 1)
             store.addContent(id, "original content")
             check("failed exact-text extraction preserves pending flag and previous text",
                   !Indexer.persistContentExtraction(store, id: id, passages: nil) &&

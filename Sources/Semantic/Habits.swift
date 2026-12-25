@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SQLite3
 
 // What the user opens, at what hour, and from which app, learned from picks in the bar and from app switches.
@@ -26,6 +26,9 @@ final class Habits {
     private var cachedPrior: (version: Int, hour: Int, ctx: String, value: [String: Float])?
     private var context = ""  // the app that was in front when the bar opened
 
+    private var focus = FileContext()
+    private var session = 0
+    private var recent: [(key: String, time: Double, sameApp: Bool)] = []
     private let path: String
     init(path: String? = nil) { self.path = path ?? Paths.db }
 
@@ -91,9 +94,41 @@ final class Habits {
 
     // MARK: recording
 
-    func setContext(_ app: String?) {
+    func setContext(_ app: String?, pid: pid_t? = nil) {
         lock.lock(); defer { lock.unlock() }
         if context != (app ?? "") { context = app ?? ""; version += 1 }
+        session += 1
+        focus = FileContext()
+        guard let pid else { return }
+        let token = session
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let folder = FileContext.focusedFolder(pid) else { return }
+            let next = FileContext(folder: folder)
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard token == self.session else { return }
+            self.focus = next
+            DispatchQueue.main.async { Engine.shared.onChange?() }
+        }
+    }
+
+    // prior() assembles these from the same rows and on the same cache lifetime.
+    func fileContext(in ix: Index) -> FileContext {
+        lock.lock(); defer { lock.unlock() }
+        var result = focus
+        for r in recent {
+            guard let i = ix.byPath[r.key] else { continue }
+            let e = ix.entries[i]
+            let dir = e.kind == .folder ? e.path : parentPath(e.path)
+            if dir == "/" || dir == Paths.home { continue }
+            if result.folders.count < 3 { result.folders.insert(dir) }
+            if r.sameApp && result.appFolder.isEmpty {
+                result.appFolder = dir
+                if e.kind != .folder { result.ext = e.ext }
+            }
+            if result.folders.count == 3 && !result.appFolder.isEmpty { break }
+        }
+        return result
     }
 
     // a result chosen in the bar; `query` is empty when it was a suggestion
@@ -196,6 +231,11 @@ final class Habits {
             let s = score(key, hour: hour, now: now)
             if s > 0.05 { out[key] = s }
         }
+        recent = cells.compactMap { r, c in
+            guard r.key.hasPrefix("/"), !r.key.hasSuffix(".app"), c.t > now - 7 * 86400,
+                  r.ctx.isEmpty || r.ctx == context else { return nil }
+            return (r.key, c.t, !r.ctx.isEmpty)
+        }.sorted { $0.time > $1.time }
         cachedPrior = (version, hour, context, out)
         return out
     }
@@ -228,5 +268,49 @@ final class Habits {
             }
         }
         return exact.merging(partial) { $0 + min($1, 2) }
+    }
+}
+
+// Only breaks ties between already-relevant files. No document paths from
+// Accessibility are persisted, and an unresponsive app cannot hold up typing.
+struct FileContext {
+    var folder = "", project = "", appFolder = "", ext = ""
+    var folders = Set<String>()
+
+    init(folder: String = "") {
+        self.folder = folder
+        var dir = folder
+        while dir.count > 1, dir != Paths.home {
+            if ["/.git", "/Package.swift", "/package.json", "/pyproject.toml"].contains(where: { FileManager.default.fileExists(atPath: dir + $0) }) {
+                project = dir + "/"
+                break
+            }
+            dir = parentPath(dir)
+        }
+    }
+
+    static func focusedFolder(_ pid: pid_t) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let window = value, CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        let w = window as! AXUIElement
+        AXUIElementSetMessagingTimeout(w, 0.08)
+        guard AXUIElementCopyAttributeValue(w, kAXDocumentAttribute as CFString, &value) == .success,
+              let s = value as? String, let url = URL(string: s), url.isFileURL,
+              !url.path.hasPrefix("/Volumes/"), url.path.hasPrefix("/") else { return nil }
+        return url.hasDirectoryPath ? url.path : parentPath(url.path)
+    }
+
+    func boost(_ e: Entry) -> Float {
+        guard e.kind.isFile, e.kind != .app, !folder.isEmpty || !folders.isEmpty else { return 0 }
+        let dir = parentPath(e.path)
+        if dir == folder { return 1.1 }
+        if !project.isEmpty && e.path.hasPrefix(project) { return 0.8 }
+        if dir == appFolder { return 0.7 }
+        if folders.contains(dir) { return 0.45 }
+        return !ext.isEmpty && e.ext == ext ? 0.2 : 0
     }
 }

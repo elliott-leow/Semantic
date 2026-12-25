@@ -44,8 +44,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         add("Quit Semantic", #selector(quit), "q")
         menu.delegate = self
-        item.menu = menu
-        refresh()
+        item.menu = menu // menuWillOpen refreshes the count on demand
     }
 
     func remove() { NSStatusBar.system.removeStatusItem(item) }
@@ -120,30 +119,6 @@ extension AppDelegate {
             }
             return
         }
-        guard let exe = Bundle.main.executablePath else { return }
-        lastIndexRun = Date()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = ["--index", "--full"]
-        p.qualityOfService = .utility
-        p.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.indexer = nil
-                self.progressTimer?.invalidate()
-                self.bar.status = ""
-                Engine.shared.reloadIndex()
-                if self.pendingIndex { self.pendingIndex = false; self.startIndexer() }
-            }
-        }
-        guard (try? p.run()) != nil else { return Toast.show("✗ Could not start the indexer", seconds: 4) }
-        indexer = p
-        Toast.show("Rebuilding the index…")
-        progressTimer?.invalidate()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self, let s = Store(readonly: true)?.metaString("progress") else { return }
-            self.bar.status = "Indexing \(s)"
-        }
-        menuBar?.refresh()
+        startIndexer(rebuild: true)
     }
 }

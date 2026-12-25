@@ -237,7 +237,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         reindexTimer?.invalidate()
         reindexTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { _ in
             guard let d = AppDelegate.shared else { return }
-            if changes["roots"] != nil { d.watchFiles() } // new roots need a new FSEvents stream
+            if changes["roots"] != nil || changes["excludes"] != nil { d.watchFiles() }
             guard !d.indexingPaused else { return }
             d.pendingIndex = d.indexer != nil
             d.startIndexer()
